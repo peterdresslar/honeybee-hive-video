@@ -1,4 +1,4 @@
-"""Local unattended orchestration; scientific stages and their QC gate stay unchanged."""
+"""Local unattended orchestration for versioned resequencing profiles."""
 
 from __future__ import annotations
 
@@ -17,6 +17,14 @@ from pathlib import Path
 from . import cli
 
 PROFILE = "edmond-2019-v1"
+MATRIX_PROFILE = "edmond-2019-v2"
+PROFILES = (PROFILE, MATRIX_PROFILE)
+
+
+def order_filename(profile: str) -> str:
+    if profile not in PROFILES:
+        raise ValueError(f"Expected profile in {PROFILES}, got {profile!r}")
+    return "global_order.csv" if profile == MATRIX_PROFILE else "greedy_order.csv"
 
 
 def file_sha256(path: Path) -> str:
@@ -62,11 +70,12 @@ def _stage(command: list[str], log_path: Path) -> None:
         raise RuntimeError(f"Resequencing {command[0]} returned {outcome}; see {log_path}")
 
 
-def _commands(video: Path, root: Path) -> dict[str, list[str]]:
-    """Tracked edmond-2019-v1 settings; no input-dependent threshold changes."""
+def _commands(video: Path, root: Path, profile: str) -> dict[str, list[str]]:
+    """Pin the stage settings, including the source-ordinal policy, in the run manifest."""
+    matrix = profile == MATRIX_PROFILE
     qc, order, review = root / "qc", root / "order", root / "review"
     segments = str(root / "segments/segments.csv")
-    order_csv, edges = str(order / "greedy_order.csv"), str(order / "ranked_edges.csv")
+    order_csv, edges = str(order / order_filename(profile)), str(order / "ranked_edges.csv")
     return {
         "detect": [
             "detect",
@@ -81,6 +90,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             "400",
             "--threshold-mode",
             "mad",
+            *(["--source-ordinals"] if matrix else []),
         ],
         "summarize": [
             "summarize",
@@ -101,6 +111,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             str(qc / "jump_events.csv"),
             "--out",
             str(qc / "cut_review.proposed.csv"),
+            *(["--allow-empty"] if matrix else []),
         ],
         "build-segments": [
             "build-segments",
@@ -110,6 +121,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             "--input-kind",
             "cut-review",
             "--count-frames",
+            *(["--piece-frames", "1800"] if matrix else []),
             "--out",
             segments,
         ],
@@ -124,9 +136,10 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             "--sample-width",
             "96",
             "--signature",
-            "trajectory",
+            "cross" if matrix else "trajectory",
             "--top-k",
-            "10",
+            "0" if matrix else "10",
+            *(["--solver-time-limit-s", "120"] if matrix else []),
         ],
         "qc": [
             "qc",
@@ -141,6 +154,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             str(review),
             "--max-robust-z",
             "15",
+            *(["--all-source-frames"] if matrix else []),
             "--min-margin-ratio",
             "2",
         ],
@@ -180,6 +194,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
             edges,
             "--order-csv",
             order_csv,
+            *(["--all-source-frames"] if matrix else []),
             "--require-complete-order",
             "--out",
             str(root / "output/resequenced.archival.mp4"),
@@ -205,7 +220,7 @@ def _commands(video: Path, root: Path) -> dict[str, list[str]]:
     }
 
 
-def _validate_qc(root: Path, video: Path) -> str:
+def _validate_qc(root: Path, video: Path, profile: str) -> str:
     from .diagnostics.auto_qc_segment_joins import validate_summary_inputs
 
     summary = root / "review/auto_qc.summary.json"
@@ -213,12 +228,17 @@ def _validate_qc(root: Path, video: Path) -> str:
         summary,
         video,
         root / "segments/segments.csv",
-        root / "order/greedy_order.csv",
+        root / "order" / order_filename(profile),
         root / "qc/metadata.json",
     )
     if not valid:
         raise ValueError(message)
-    decision = json.loads(summary.read_text())["decision"]
+    report = json.loads(summary.read_text())
+    if report.get("settings", {}).get("all_source_frames", False) is not (
+        profile == MATRIX_PROFILE
+    ):
+        raise ValueError("QC endpoint policy does not match the requested profile")
+    decision = report["decision"]
     if decision not in {"auto_pass", "manual_review_required"}:
         raise ValueError(f"Unexpected auto-QC decision: {decision!r}")
     return decision
@@ -269,7 +289,7 @@ def _record_failure(root: Path, manifest: dict, error: BaseException) -> None:
 def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
     """Run to a validated render or a manual-review stop, in a new directory.
 
-    Select ``edmond-2019-v1`` explicitly for the 25 fps unattended pilot method.
+    Select ``edmond-2019-v2`` for matrix scoring or ``edmond-2019-v1`` for the original pilot.
     Returns a run manifest with ``status``, ``video`` and ``review_video`` paths.
     A manual-review stop is a normal return; computation failures raise.
     Source cuts remain unreviewed, even if joins pass or are manually approved.
@@ -279,8 +299,8 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
 
     from .diagnostics.auto_qc_segment_joins import input_fingerprint
 
-    if profile != PROFILE:
-        raise ValueError(f"Expected profile {PROFILE!r}; got {profile!r}")
+    if profile not in PROFILES:
+        raise ValueError(f"Expected profile in {PROFILES}, got {profile!r}")
     video, root = Path(video).expanduser().resolve(), Path(out_dir).expanduser().resolve()
     if not video.is_file():
         raise FileNotFoundError(f"Source video does not exist: {video}")
@@ -289,8 +309,11 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
     binaries = setup_ffmpeg()
     probe = _probe(video, binaries["ffprobe"]["path"])
     if _frame_rate(probe, video) != 25:
-        raise ValueError(f"Profile {PROFILE} requires 25 fps input: {video}")
-    commands = _commands(video, root)
+        raise ValueError(f"Profile {profile} requires 25 fps input: {video}")
+    commands = _commands(video, root, profile)
+    packages = ["hive-video", "numpy", "opencv-python", "pillow"]
+    if profile == MATRIX_PROFILE:
+        packages.append("scipy")
     package_dir = Path(__file__).resolve().parents[1]
     manifest = {
         "schema_version": 1,
@@ -309,9 +332,7 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
             **_checkout_identity(package_dir),
             "python": sys.version,
             "executable": sys.executable,
-            "packages": {
-                name: version(name) for name in ("hive-video", "numpy", "opencv-python", "pillow")
-            },
+            "packages": {name: version(name) for name in packages},
             "source_sha256": {
                 str(p.relative_to(package_dir)): file_sha256(p)
                 for p in sorted(package_dir.rglob("*.py"))
@@ -336,7 +357,7 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
             _check_source(manifest)
             _stage(commands[stage], root / "stages.log")
         _check_source(manifest)
-        decision = _validate_qc(root, video)
+        decision = _validate_qc(root, video, profile)
         manifest["join_qc_decision"] = decision
         if decision == "auto_pass":
             return _render(root, manifest)
@@ -373,11 +394,11 @@ def approve_resequence(out_dir: Path, *, reviewer: str, note: str) -> dict:
         raise ValueError(f"Expected manual_review_required; got {manifest['status']!r}")
     video = Path(manifest["source"]["path"])
     _check_source(manifest)
-    if manifest["profile"] != PROFILE or manifest["commands"] != _commands(video, root):
+    if manifest["commands"] != _commands(video, root, manifest["profile"]):
         raise ValueError(f"Run settings or location changed: {root}")
     if manifest["artifacts"] != _artifacts(root):
         raise ValueError(f"Run artifacts changed; the saved review is stale: {root}")
-    if _validate_qc(root, video) != "manual_review_required":
+    if _validate_qc(root, video, manifest["profile"]) != "manual_review_required":
         raise ValueError("The current QC report no longer requests manual review")
     if (root / "output").exists():
         raise FileExistsError(f"Unexpected rendering output already exists: {root / 'output'}")
@@ -398,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.add_argument("--video", type=Path, required=True)
     run.add_argument("--out-dir", type=Path, required=True)
-    run.add_argument("--profile", choices=(PROFILE,), required=True)
+    run.add_argument("--profile", choices=PROFILES, required=True)
     finish = subparsers.add_parser(
         "finish", help="Approve the reviewed joins and finish rendering."
     )

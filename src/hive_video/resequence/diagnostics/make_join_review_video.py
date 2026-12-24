@@ -262,6 +262,9 @@ def compact_qc_value(value: object) -> str:
 def compact_qc_reasons(value: object) -> str:
     replacements = {
         "selected_successor_not_rank1": "rank>1",
+        "selected_predecessor_not_rank1": "prev rank>1",
+        "predecessor_margin_below_min": "prev margin<min",
+        "nonpositive_distance_rise": "rise<=0",
         "robust_z_above_max": "z>max",
         "margin_ratio_below_min": "margin<min",
         "detector_mad_not_positive": "MAD=0",

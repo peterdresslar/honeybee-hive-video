@@ -41,6 +41,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Require --order-csv to be a complete permutation of every segment.",
     )
     parser.add_argument(
+        "--all-source-frames",
+        action="store_true",
+        help=(
+            "Require a fresh output and a complete explicit order. Render and verify "
+            "every source frame including the final one. No slicing, resume or overwrite."
+        ),
+    )
+    parser.add_argument(
         "--start-segment",
         type=int,
         default=0,
@@ -117,7 +125,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "case-insensitively. Checked between segment chunks."
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.all_source_frames:
+        if args.order_csv is None or not args.require_complete_order:
+            parser.error("--all-source-frames requires --order-csv and --require-complete-order")
+        if args.max_segments is not None or args.order_start or args.order_count is not None:
+            parser.error("--all-source-frames cannot render a slice of the order")
+        if args.overwrite:
+            parser.error("--all-source-frames requires fresh output without --overwrite")
+    return args
 
 
 def seconds_to_mmss(seconds: float) -> str:
@@ -447,6 +463,31 @@ def artifacts_are_complete(video: Path, mapping: Path, expected_frames: int) -> 
     return video_frame_count(video) == expected_frames
 
 
+def verify_complete_mapping(path: Path, segments: dict[int, dict], order: list[dict]) -> None:
+    """Check the final map against the requested permutation, including chunk boundaries."""
+    expected = (
+        (row["segment_id"], source_idx)
+        for row in order
+        for source_idx in range(
+            segments[row["segment_id"]]["start_frame_idx"],
+            segments[row["segment_id"]]["end_frame_idx"] + 1,
+        )
+    )
+    with path.open(newline="") as handle:
+        pairs = zip(expected, csv.DictReader(handle), strict=True)
+        for output_idx, ((segment_id, source_idx), row) in enumerate(pairs):
+            actual = (
+                int(row["output_frame_idx"]),
+                int(row["segment_id"]),
+                int(row["source_frame_idx"]),
+            )
+            if actual != (output_idx, segment_id, source_idx):
+                raise ValueError(
+                    f"Invalid mapping in {path} at output {output_idx}: expected segment "
+                    f"{segment_id}, source frame {source_idx}, got {actual}"
+                )
+
+
 def concat_part_videos(out: Path, part_rows: list[dict]) -> bool:
     ready = [Path(row["part_video"]) for row in part_rows if row["status"] == "done"]
     if len(ready) != len(part_rows):
@@ -562,6 +603,8 @@ def write_metadata(
         "final_video_written": final_video_written,
         "final_mapping_written": final_mapping_written,
     }
+    if args.all_source_frames:
+        metadata["all_source_frames"] = True
     partial = path.with_suffix(f"{path.suffix}.partial")
     partial.write_text(json.dumps(metadata, indent=2) + "\n")
     partial.replace(path)
@@ -593,20 +636,45 @@ def main(argv: list[str] | None = None) -> int:
     parts_manifest_path = out.with_suffix(".parts_manifest.csv")
     parts_dir = out.with_suffix("")
     parts_dir = parts_dir.parent / f"{parts_dir.name}_parts"
-    parts_dir.mkdir(parents=True, exist_ok=True)
+    source_video = next(iter(segments.values()))["source_video"]
+    if args.all_source_frames:
+        from hive_video.resequence.diagnostics.auto_qc_segment_joins import load_segments
+
+        # Use the same gap, overlap, duration and source checks as the QC gate.
+        source_video = source_video.expanduser().resolve()
+        checked = load_segments(args.segments.expanduser().resolve(), source_video)
+        frame_count = video_frame_count(source_video)
+        expected = sum(segment.duration_frames for segment in checked.values())
+        if frame_count != expected:
+            raise ValueError(
+                f"Segment coverage is {expected} frames but OpenCV reports "
+                f"{frame_count} for {source_video}"
+            )
+        # V1 checkpoints are only validated by length. Equal lengths can hide a
+        # different order, so never reuse previous output under this policy.
+        sidecars = (order_path, mapping_path, metadata_path, parts_manifest_path)
+        for artifact in (
+            out,
+            out.with_suffix(".concat_list.txt"),
+            out.with_name(f".{out.stem}.partial{out.suffix}"),
+            *sidecars,
+            *(p.with_suffix(p.suffix + ".partial") for p in sidecars),
+        ):
+            if artifact.exists() or artifact.is_symlink():
+                raise FileExistsError(f"Choose a fresh render output, found {artifact}")
+    parts_dir.mkdir(parents=True, exist_ok=not args.all_source_frames)
     write_order(order_path, order)
     safeword_file = args.safeword_file.expanduser()
     if not safeword_file.is_absolute():
         safeword_file = Path.cwd() / safeword_file
 
-    source_video = next(iter(segments.values()))["source_video"]
     cap = cv2.VideoCapture(str(source_video))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open source video: {source_video}")
     source_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     source_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     reported_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if reported_frame_count > 0:
+    if not args.all_source_frames and reported_frame_count > 0:
         max_decodable_frame_idx = reported_frame_count - 2
         for segment in segments.values():
             if segment["end_frame_idx"] > max_decodable_frame_idx:
@@ -710,13 +778,24 @@ def main(argv: list[str] | None = None) -> int:
                                 )
                                 continue
                             if source_frame_idx == segment["start_frame_idx"]:
-                                cap.set(cv2.CAP_PROP_POS_FRAMES, source_frame_idx)
+                                seek_ok = cap.set(cv2.CAP_PROP_POS_FRAMES, source_frame_idx)
+                                if args.all_source_frames and not seek_ok:
+                                    raise RuntimeError(
+                                        f"Cannot seek to source frame {source_frame_idx}"
+                                    )
                             ok, frame = cap.read()
                             if not ok:
                                 raise RuntimeError(
                                     f"Could not read source frame {source_frame_idx} "
                                     f"while writing part {part_index}"
                                 )
+                            if args.all_source_frames:
+                                position = cap.get(cv2.CAP_PROP_POS_FRAMES)
+                                if position != source_frame_idx + 1:
+                                    raise RuntimeError(
+                                        f"After reading source frame {source_frame_idx}, expected "
+                                        f"decoder position {source_frame_idx + 1}, got {position}"
+                                    )
                             frame = cv2.resize(
                                 frame,
                                 (out_width, out_height),
@@ -826,8 +905,13 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(
                     f"Final artifacts failed validation: {out}, {mapping_path}"
                 )
+    elif args.all_source_frames:
+        print("render stopped before completion, use a fresh output for a new run", flush=True)
     else:
         print("not all parts are complete; final concat deferred until restart", flush=True)
+
+    if all_parts_done and args.all_source_frames:
+        verify_complete_mapping(mapping_path, segments, order)
 
     write_metadata(
         metadata_path,

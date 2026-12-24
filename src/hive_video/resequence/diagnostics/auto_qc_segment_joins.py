@@ -17,12 +17,13 @@ import os
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import cv2
+import numpy as np
 
 from .. import detect_video_discontinuities as detector
 
@@ -32,6 +33,16 @@ JOIN_SCORES_NAME = "auto_qc.join_scores.csv"
 FLAGGED_JOINS_NAME = "auto_qc.flagged_joins.csv"
 SUMMARY_NAME = "auto_qc.summary.json"
 MAD_NORMAL_SCALE = 1.4826
+ADJACENCY_FIELDS = [
+    "lag10",
+    "mean",
+    "rise",
+    "gap_estimate_frames",
+    "predecessor_rank",
+    "alternative_predecessor",
+    "predecessor_margin_ratio",
+    "predecessor_margin_unbounded",
+]
 
 JOIN_SCORE_FIELDS = [
     "join_index",
@@ -157,6 +168,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=float,
         default=10.0,
         help="Print decode progress after this many wall-clock seconds; use 0 to disable.",
+    )
+    parser.add_argument(
+        "--all-source-frames",
+        action="store_true",
+        help="Use exact endpoints, both directions and 10×10 matrix QC (v2).",
     )
     return parser.parse_args(argv)
 
@@ -420,6 +436,8 @@ def retain_detector_frames(
     info: detector.VideoInfo,
     progress_every_frames: int,
     progress_every_seconds: float,
+    *,
+    source_ordinals: bool = False,
 ) -> dict[int, bytes]:
     """Decode sequentially and retain only segment starts and selected-source ends."""
 
@@ -435,7 +453,13 @@ def retain_detector_frames(
     last_progress_at = started_at
     last_idx: int | None = None
     for idx, frame in enumerate(
-        detector.stream_gray_frames(video, width, height, max_frames=maximum + 1)
+        detector.stream_gray_frames(
+            video,
+            width,
+            height,
+            max_frames=None if source_ordinals else maximum + 1,
+            source_ordinals=source_ordinals,
+        )
     ):
         last_idx = idx
         if idx in needed_indices:
@@ -450,6 +474,8 @@ def retain_detector_frames(
             last_progress_frame = idx
             last_progress_at = now
 
+    if source_ordinals and last_idx != maximum:
+        raise ValueError(f"Decoded final frame {last_idx}, expected {maximum} in {video}")
     if last_idx is not None:
         estimated_frames = (
             round(info.duration_s * info.fps)
@@ -484,6 +510,89 @@ def retain_detector_frames(
     return retained
 
 
+def boundary_windows(
+    video: Path,
+    segments: Mapping[int, Segment],
+    info: detector.VideoInfo,
+    width: int,
+    height: int,
+    progress_frames: int,
+    progress_seconds: float,
+) -> tuple[dict[int, bytes], dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Decode in source ordinal order and keep only the two 10-frame windows per piece."""
+    needed = set()
+    for piece in segments.values():
+        if piece.duration_frames < 10:
+            raise ValueError(f"Segment {piece.segment_id} has fewer than 10 frames")
+        needed.update(range(piece.start_frame_idx, piece.start_frame_idx + 10))
+        needed.update(range(piece.end_frame_idx - 9, piece.end_frame_idx + 1))
+    frames = retain_detector_frames(
+        video, width, height, needed, info, progress_frames, progress_seconds, source_ordinals=True
+    )
+
+    def window(first: int) -> np.ndarray:
+        return np.frombuffer(
+            b"".join(frames[i] for i in range(first, first + 10)), dtype=np.uint8
+        ).reshape(10, width * height)
+
+    starts = {i: window(s.start_frame_idx) for i, s in segments.items()}
+    ends = {i: window(s.end_frame_idx - 9) for i, s in segments.items()}
+    return frames, starts, ends
+
+
+def review_adjacency(
+    scores: list[JoinScore],
+    starts: dict[int, np.ndarray],
+    ends: dict[int, np.ndarray],
+    min_margin_ratio: float,
+    require_rank1: bool,
+) -> tuple[list[JoinScore], list[dict]]:
+    """Check the other direction too. The last unused candidate need not be a good match."""
+    from ..adjacency import describe_join
+
+    checked, details = [], []
+    for score in scores:
+        a, b = score.from_segment_id, score.to_segment_id
+        detail = describe_join(ends[a], starts[b])
+        if score.selected_mean_abs_diff != detail["corner"]:
+            raise ValueError(f"Direct QC disagrees with the matrix corner for join {a} to {b}")
+        # Compare B's first frame to every other possible predecessor's last.
+        incoming = sorted(
+            (detector.mean_abs_diff(window[-1], starts[b][0]), i)
+            for i, window in ends.items()
+            if i != b
+        )
+        rank = next(k for k, (_, i) in enumerate(incoming, 1) if i == a)
+        alternative, other = next(((d, i) for d, i in incoming if i != a), (None, None))
+        margin, unbounded = _margin_ratio(detail["corner"], alternative)
+        reasons = list(score.reasons)
+        if require_rank1 and rank != 1:
+            reasons.append("selected_predecessor_not_rank1")
+        if margin < min_margin_ratio:
+            reasons.append("predecessor_margin_below_min")
+        if detail["rise"] <= 0:
+            reasons.append("nonpositive_distance_rise")
+        checked.append(
+            replace(
+                score,
+                reasons=tuple(reasons),
+                decision="manual_review_required" if reasons else "auto_pass",
+            )
+        )
+        details.append(
+            dict(
+                detail,
+                from_segment_id=a,
+                to_segment_id=b,
+                predecessor_rank=rank,
+                alternative_predecessor=other,
+                predecessor_margin_ratio=None if unbounded else margin,
+                predecessor_margin_unbounded=unbounded,
+            )
+        )
+    return checked, details
+
+
 def robust_z(distance: float, metadata: DetectorMetadata) -> float | None:
     if metadata.distance_mad <= 0.0:
         return None
@@ -509,8 +618,17 @@ def score_joins(
     max_robust_z: float,
     min_margin_ratio: float,
     require_rank1: bool,
+    *,
+    all_source_frames: bool = False,
 ) -> list[JoinScore]:
-    """Score each selected successor against the segment starts still available."""
+    """Check all nonself starts in v2 and the remaining starts in v1."""
+
+    def endpoint(segment: Segment) -> int:
+        return (
+            segment.end_frame_idx
+            if all_source_frames
+            else actual_segment_end(segment, reported_frame_count)
+        )
 
     scores: list[JoinScore] = []
     for join_order, (from_id, selected_id) in enumerate(
@@ -518,14 +636,14 @@ def score_joins(
     ):
         from_segment = segments[from_id]
         selected_segment = segments[selected_id]
-        endpoint_idx = actual_segment_end(from_segment, reported_frame_count)
+        endpoint_idx = endpoint(from_segment)
         from_segment_emits_frames = endpoint_idx >= from_segment.start_frame_idx
         endpoint_frame = (
             retained_frames.get(endpoint_idx) if from_segment_emits_frames else None
         )
 
         candidates: list[tuple[float, int]] = []
-        used_segment_ids = set(order[: join_order + 1])
+        used_segment_ids = {from_id} if all_source_frames else set(order[: join_order + 1])
         available_successors = [
             segments[segment_id]
             for segment_id in order
@@ -533,7 +651,7 @@ def score_joins(
         ]
         if endpoint_frame is not None:
             for candidate in available_successors:
-                candidate_end = actual_segment_end(candidate, reported_frame_count)
+                candidate_end = endpoint(candidate)
                 if candidate.start_frame_idx > candidate_end:
                     continue
                 start_frame = retained_frames.get(candidate.start_frame_idx)
@@ -561,7 +679,7 @@ def score_joins(
             reasons.append("from_segment_emits_no_frames")
         elif endpoint_frame is None:
             reasons.append("missing_from_actual_end_frame")
-        selected_actual_end = actual_segment_end(selected_segment, reported_frame_count)
+        selected_actual_end = endpoint(selected_segment)
         if selected_segment.start_frame_idx > selected_actual_end:
             reasons.append("selected_segment_emits_no_frames")
         elif retained_frames.get(selected_segment.start_frame_idx) is None:
@@ -660,7 +778,9 @@ def join_score_csv_row(score: JoinScore) -> dict[str, Any]:
     }
 
 
-def write_csv_atomically(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
+def write_csv_atomically(
+    path: Path, rows: Iterable[Mapping[str, Any]], *, adjacency: bool = False
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".partial"
@@ -669,7 +789,8 @@ def write_csv_atomically(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
     temporary = Path(temporary_name)
     try:
         with temporary.open("w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=JOIN_SCORE_FIELDS)
+            fields = JOIN_SCORE_FIELDS + ADJACENCY_FIELDS if adjacency else JOIN_SCORE_FIELDS
+            writer = csv.DictWriter(handle, fieldnames=fields)
             writer.writeheader()
             for row in rows:
                 writer.writerow(row)
@@ -948,9 +1069,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     reported_frame_count = opencv_reported_frame_count(video)
-    needed = required_frame_indices(segments, order, reported_frame_count)
     frames: dict[int, bytes]
-    if len(order) == 1:
+    if args.all_source_frames:
+        if reported_frame_count != max(s.end_frame_idx for s in segments.values()) + 1:
+            raise ValueError("OpenCV frame count differs from source coverage")
+        frames, starts, ends = boundary_windows(
+            video,
+            segments,
+            info,
+            metadata.comparison_width,
+            metadata.comparison_height,
+            args.progress_every_frames,
+            args.progress_every_seconds,
+        )
+    elif len(order) == 1:
         frames = {}
         print("one-segment order: no joins to decode or score", flush=True)
     else:
@@ -963,7 +1095,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             video,
             metadata.comparison_width,
             metadata.comparison_height,
-            needed,
+            required_frame_indices(segments, order, reported_frame_count),
             info,
             args.progress_every_frames,
             args.progress_every_seconds,
@@ -978,13 +1110,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         args.max_robust_z,
         args.min_margin_ratio,
         args.require_rank1,
+        all_source_frames=args.all_source_frames,
     )
+    if args.all_source_frames:
+        scores, details = review_adjacency(
+            scores, starts, ends, args.min_margin_ratio, args.require_rank1
+        )
     score_rows = [join_score_csv_row(score) for score in scores]
-    flagged_rows = [
-        join_score_csv_row(score) for score in scores if score.decision != "auto_pass"
-    ]
-    write_csv_atomically(out_dir / JOIN_SCORES_NAME, score_rows)
-    write_csv_atomically(out_dir / FLAGGED_JOINS_NAME, flagged_rows)
+    if args.all_source_frames:
+        for row, detail in zip(score_rows, details, strict=True):
+            row.update({field: detail[field] for field in ADJACENCY_FIELDS})
+    flagged_rows = [row for row in score_rows if row["decision"] != "auto_pass"]
+    write_csv_atomically(out_dir / JOIN_SCORES_NAME, score_rows, adjacency=args.all_source_frames)
+    write_csv_atomically(
+        out_dir / FLAGGED_JOINS_NAME, flagged_rows, adjacency=args.all_source_frames
+    )
 
     # The raw videos are tens of gigabytes and have already been checksum
     # verified by the downloader. Avoid a second full-file read after decoding;
@@ -1010,6 +1150,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         min_margin_ratio=args.min_margin_ratio,
         require_rank1=args.require_rank1,
     )
+    if args.all_source_frames:
+        summary.update(
+            method="bidirectional_matrix_join_qc",
+            method_version="2.0",
+            method_description="All nonself one-frame predecessors and successors plus 10×10 distance rise.",
+            adjacency=details,
+        )
+        summary["settings"].update(
+            all_source_frames=True,
+            terminal_frame_rule="inclusive decoded endpoint",
+            window_frames=10,
+            near_lags=[1, 4],
+            far_lags=[16, 19],
+            minimum_rise_exclusive=0,
+        )
     write_json_atomically(out_dir / SUMMARY_NAME, summary)
 
     counts = summary["counts"]

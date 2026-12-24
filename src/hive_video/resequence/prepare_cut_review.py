@@ -30,6 +30,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--events", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow a header-only table for interval recovery.",
+    )
     return parser.parse_args(argv)
 
 
@@ -70,7 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     events = args.events.expanduser().resolve()
     out = args.out.expanduser().resolve()
     rows = prepare_rows(events)
-    if not rows:
+    if not rows and not args.allow_empty:
         raise RuntimeError(f"No discontinuity events found in {events}")
     write_rows(out, rows)
     proposed = sum(row["keep"] == "1" for row in rows)

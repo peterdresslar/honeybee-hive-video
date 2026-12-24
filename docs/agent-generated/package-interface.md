@@ -77,7 +77,7 @@ Resolution may fetch the archive manifest; it does not download video. `--manife
 
 ### Automatic resequencing (working checkout; awaiting release)
 
-Run the unattended 25 fps hive-video profile in a new output directory:
+Select a profile explicitly for a 25 fps source in a fresh output directory. The experimental [matrix profile](resequencing.md#matrix-ordering-for-the-2019-recordings) uses `--profile edmond-2019-v2` or Python `profile="edmond-2019-v2"`. It requires the updated resequencing extra including SciPy. To reproduce the original pilot, use the following command.
 
 ```bash
 hive-video resequence run --video source.mp4 --out-dir work/example_01 --profile edmond-2019-v1
@@ -101,7 +101,7 @@ result = approve_resequence(output_dir, reviewer="Your name", note="What you che
 
 The returned dictionary and `run.json` contain `status` (`complete` or `manual_review_required`), `video`, and `review_video`. Stage logs, settings, software identity, and checksums stay in the run directory. Failures raise and are recorded as `failed`; choose a fresh directory or use the staged tools for recovery. Existing directories are refused. During rendering, write `sea cucumber` to the run's `STOP` file to stop between chunks; this leaves an incomplete run.
 
-Source cuts retain `unreviewed_pilot` provenance, including after join approval. QC checks continuity and ambiguity, not complete source-cut detection or absolute chronology. An unacceptable join needs correction through the [staged workflow](resequencing.md), not approval. The existing renderer omits the nominal final source frame. See [HV-P003](METHODS.md#hv-p003-local-automatic-resequencing-with-one-join-review-boundary) for fixed settings and limits.
+Source cuts retain `unreviewed_pilot` provenance, including after join approval. QC checks continuity and ambiguity, not complete source-cut detection or absolute chronology. An unacceptable join needs correction through the [staged workflow](resequencing.md), not approval. V1 omits the nominal final source frame. V2 checks that every source frame is mapped exactly once. See [HV-P003](METHODS.md#hv-p003-local-automatic-resequencing-with-one-join-review-boundary) for fixed settings and limits.
 
 Until release, install the working checkout with `python -m pip install -e '.[resequence]'` from its root. Restart an already running notebook kernel after changing installations.
 

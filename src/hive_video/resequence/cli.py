@@ -55,6 +55,11 @@ def _render(argv: list[str]) -> int:
         raise ValueError("Render requires an explicit source_video in every segment row")
     load_complete_order(settings.order_csv.expanduser().resolve(), segments)
     summary = json.loads(inputs.qc_summary.expanduser().read_text())
+    if (
+        summary.get("settings", {}).get("all_source_frames", False)
+        is not settings.all_source_frames
+    ):
+        raise ValueError("Renderer endpoint policy differs from the validated QC report")
     decision = summary["decision"]
     if decision == "manual_review_required":
         if inputs.qc_approval is None:
@@ -125,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .compress_resequenced import main as run
         result = run(args.stage_args)
     except ModuleNotFoundError as error:
-        if error.name in {"numpy", "cv2", "PIL"}:
+        if error.name in {"numpy", "cv2", "PIL", "scipy"}:
             raise RuntimeError(
                 f"Resequencing stage {args.stage!r} requires {error.name}; "
                 "install the optional dependencies with: "

@@ -19,6 +19,7 @@ resequence = [
     "numpy>=1.26",
     "opencv-python>=4.13.0.92",
     "pillow>=12.2.0",
+    "scipy>=1.13",
 ]
 
 [project.scripts]

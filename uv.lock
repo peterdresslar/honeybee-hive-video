@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -682,6 +682,7 @@ wheels = [
 name = "hive-video"
 version = "0.1.1"
 source = { editable = "." }
+default-groups = ["dev", "research"]
 dependencies = [
     { name = "certifi" },
     { name = "filelock" },
@@ -693,6 +694,7 @@ resequence = [
     { name = "numpy" },
     { name = "opencv-python" },
     { name = "pillow" },
+    { name = "scipy" },
 ]
 
 [package.dev-dependencies]
@@ -722,6 +724,7 @@ requires-dist = [
     { name = "opencv-python", marker = "extra == 'resequence'", specifier = ">=4.13.0.92" },
     { name = "pillow", marker = "extra == 'resequence'", specifier = ">=12.2.0" },
     { name = "portable-ffmpeg", specifier = "==0.3.0" },
+    { name = "scipy", marker = "extra == 'resequence'", specifier = ">=1.13" },
 ]
 provides-extras = ["resequence"]
 
@@ -1641,7 +1644,7 @@ name = "pexpect"
 version = "4.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "ptyprocess", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "ptyprocess" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/42/92/cc564bf6381ff43ce1f4d06852fc19a2f11d180f23dc32d9588bee2f149d/pexpect-4.9.0.tar.gz", hash = "sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f", size = 166450, upload-time = "2023-11-25T09:07:26.339Z" }
 wheels = [

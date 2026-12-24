@@ -29,8 +29,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         prog="hive-video resequence order",
         description=(
             "Compare the last N frames of each segment with the first N frames of every "
-            "other segment and propose a greedy ordering."
-        )
+            "other segment. Cross scoring solves a single global path."
+        ),
     )
     parser.add_argument("--segments", type=Path, required=True, help="Segments CSV.")
     parser.add_argument("--out", type=Path, required=True, help="Output directory.")
@@ -50,15 +50,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--top-k",
         type=int,
         default=10,
-        help="Keep this many best outgoing matches per segment in ranked_edges.csv.",
+        help="Keep this many best outgoing matches per segment in ranked_edges.csv. Zero retains all for cross scoring.",
+    )
+    parser.add_argument(
+        "--solver-time-limit-s", type=float, help="Required solver budget for cross scoring."
     )
     parser.add_argument(
         "--signature",
-        choices=("trajectory", "mean", "median"),
+        choices=("trajectory", "mean", "median", "cross"),
         default="trajectory",
         help=(
             "How to summarize each start/end window. 'trajectory' preserves the ordered "
-            "frame sequence; 'mean' and 'median' collapse the window pixelwise."
+            "frame sequence; 'mean' and 'median' collapse the window pixelwise. 'cross' compares all 100 pairs."
         ),
     )
     return parser.parse_args(argv)
@@ -311,6 +314,81 @@ def write_order(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def order_cross_windows(
+    segments_path: Path, source_video: Path, out_dir: Path, args: argparse.Namespace
+) -> None:
+    """HV-R005. Solve over every directed edge, using true source-frame ordinals."""
+    from . import detect_video_discontinuities as detector
+    from .adjacency import cross_distances
+    from .diagnostics.auto_qc_segment_joins import (
+        boundary_windows,
+        load_segments,
+        write_json_atomically,
+    )
+    from .global_order import solve_path
+
+    if args.window_frames != 10 or args.sample_width <= 0 or args.top_k < 0:
+        raise ValueError(
+            "Cross ordering requires ten frames, a positive width and nonnegative top-k"
+        )
+    limit = args.solver_time_limit_s
+    if limit is None or not math.isfinite(limit) or limit <= 0:
+        raise ValueError("Cross ordering requires a positive finite --solver-time-limit-s")
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError(f"Choose an empty directory for global ordering: {out_dir}")
+    segments = load_segments(segments_path, source_video)
+    info = detector.probe_video(source_video)
+    width, height = detector.comparison_size(info, args.sample_width)
+    _, starts, ends = boundary_windows(source_video, segments, info, width, height, 5000, 10.0)
+    ids = sorted(segments)
+    costs = np.full((len(ids), len(ids)), np.inf)
+    edges = []
+    for i, a in enumerate(ids):
+        for j, b in enumerate(ids):
+            if i == j:
+                continue
+            cost = float(cross_distances(ends[a], starts[b]).mean())
+            costs[i, j] = cost
+            edges.append(
+                {
+                    "from_segment_id": a,
+                    "to_segment_id": b,
+                    "from_end_frame_idx": segments[a].end_frame_idx,
+                    "to_start_frame_idx": segments[b].start_frame_idx,
+                    "mean_abs_diff": cost,
+                }
+            )
+    indices, diagnostics = solve_path(costs, time_limit_s=limit)
+    rows = [
+        {
+            "order": k,
+            "segment_id": ids[j],
+            "join_cost_from_previous": "" if k == 0 else f"{costs[indices[k - 1], j]:.9f}",
+        }
+        for k, j in enumerate(indices)
+    ]
+    write_ranked_edges(out_dir / "ranked_edges.csv", edges, args.top_k or len(ids), info.fps)
+    write_order(out_dir / "global_order.csv", rows)
+    write_json_atomically(
+        out_dir / "metadata.json",
+        {
+            "segments": str(segments_path),
+            "source_video": str(source_video),
+            "segment_count": len(ids),
+            "window_frames": args.window_frames,
+            "sample_width": args.sample_width,
+            "signature": args.signature,
+            "fps": info.fps,
+            "comparison_width": width,
+            "comparison_height": height,
+            "solver": diagnostics,
+            "method": "HV-R005",
+            "directed_edges": len(edges),
+        },
+    )
+    print(f"wrote global order: {out_dir / 'global_order.csv'}")
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     segments_path = args.segments.expanduser().resolve()
@@ -321,6 +399,11 @@ def main(argv: list[str] | None = None) -> None:
     if not segments:
         raise RuntimeError("No segments found.")
     source_video = segments[0].source_video.expanduser().resolve()
+    if args.signature == "cross":
+        order_cross_windows(segments_path, source_video, out_dir, args)
+        return
+    if args.solver_time_limit_s is not None:
+        raise ValueError("--solver-time-limit-s requires --signature cross")
     source_width, source_height, fps = probe_video(source_video)
     width, height = comparison_size(source_width, source_height, args.sample_width)
 

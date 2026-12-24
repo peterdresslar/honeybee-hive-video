@@ -139,6 +139,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "is within this many frames of each expected previous-boundary frame."
         ),
     )
+    parser.add_argument(
+        "--source-ordinals",
+        action="store_true",
+        help="Decode without frame duplication or dropping, with strict thresholding.",
+    )
     return parser.parse_args(argv)
 
 
@@ -183,16 +188,26 @@ def comparison_size(info: VideoInfo, sample_width: int) -> tuple[int, int]:
     return sample_width, height
 
 
-def stream_gray_frames(video: Path, width: int, height: int, max_frames: int | None = None):
+def stream_gray_frames(
+    video: Path,
+    width: int,
+    height: int,
+    max_frames: int | None = None,
+    *,
+    source_ordinals: bool = False,
+):
     frame_size = width * height
     cmd = [
         resolve_binary("ffmpeg"),
         "-v",
-        "quiet",
+        "error" if source_ordinals else "quiet",
+        *(["-xerror"] if source_ordinals else []),
         "-i",
         str(video),
+        *(["-map", "0:v:0"] if source_ordinals else []),
         "-vf",
         f"scale={width}:{height},format=gray",
+        *(["-fps_mode", "passthrough"] if source_ordinals else []),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -388,7 +403,11 @@ def main(argv: list[str] | None = None) -> None:
     started_at = time.monotonic()
     last_progress_frame = 0
     last_progress_at = started_at
-    for idx, frame in enumerate(stream_gray_frames(video, width, height, args.max_frames)):
+    for idx, frame in enumerate(
+        stream_gray_frames(
+            video, width, height, args.max_frames, source_ordinals=args.source_ordinals
+        )
+    ):
         if prev is not None and prev_idx is not None:
             distance = mean_abs_diff(prev, frame)
             boundary_info = None
@@ -447,7 +466,9 @@ def main(argv: list[str] | None = None) -> None:
         candidates = sorted(candidates, key=lambda row: row.boundary_number or 0)
     else:
         candidates = [row for row in ranked if row.mean_abs_diff >= threshold]
-        candidates = candidates[: args.top_n] if candidates else ranked[: args.top_n]
+        candidates = (
+            candidates[: args.top_n] if candidates or args.source_ordinals else ranked[: args.top_n]
+        )
 
     metadata = {
         "video": str(video),
@@ -470,6 +491,12 @@ def main(argv: list[str] | None = None) -> None:
         "boundary_neighborhood": args.boundary_neighborhood,
         "mode": "expected_boundaries" if args.expected_interval_frames is not None else "detect",
     }
+    if args.source_ordinals:
+        metadata["source_ordinals"] = True
+        if not math.isfinite(threshold):
+            raise ValueError(
+                "No finite detector threshold for source-ordinal QC. Inspect the detector MAD."
+            )
     (out_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     include_expected = args.expected_interval_frames is not None
     if args.keep_all_distances:

@@ -80,6 +80,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "the ranked event selection."
         ),
     )
+    parser.add_argument(
+        "--piece-frames",
+        type=int,
+        help="Propose interior boundaries in exact multiples of this many frames (cut-review only).",
+    )
     return parser.parse_args(argv)
 
 
@@ -126,6 +131,8 @@ def read_jump_prev_frames(
     input_kind: str,
     single_jump_events_only: bool,
     max_duration_frames: int | None,
+    *,
+    allow_empty: bool = False,
 ) -> list[int]:
     print(f"reading {input_kind}: {path}", flush=True)
     rows = []
@@ -180,7 +187,7 @@ def read_jump_prev_frames(
         if duplicates:
             raise ValueError(f"Verified cut review contains duplicate cuts: {duplicates}")
         cuts = sorted(verified_cuts)
-        if not cuts:
+        if not cuts and not allow_empty:
             raise ValueError(f"Verified cut review selects no cuts: {path}")
         print(f"read {len(cuts)} manually verified cuts", flush=True)
         return cuts
@@ -191,6 +198,21 @@ def read_jump_prev_frames(
     return cut_frames
 
 
+def interior_cuts(cuts: list[int], count: int, piece: int, rejected: set[int]) -> list[int]:
+    """Split only exact multiples, anchored locally after any partial piece."""
+    if piece < 10:
+        raise ValueError("--piece-frames must cover at least one 10-frame window")
+    extra = []
+    start = 0
+    for stop in [*(idx + 1 for idx in cuts), count]:
+        if (stop - start) % piece == 0:
+            extra.extend(
+                pos - 1 for pos in range(start + piece, stop, piece) if pos - 1 not in rejected
+            )
+        start = stop
+    return extra
+
+
 def write_segments(
     out_path: Path,
     video: Path,
@@ -198,6 +220,9 @@ def write_segments(
     fps: float,
     duration_s: float | None,
     cut_prev_frames: list[int],
+    *,
+    additions: list[int] | None = None,
+    piece_frames: int | None = None,
 ) -> None:
     print(f"writing segments: {out_path}", flush=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -248,6 +273,8 @@ def write_segments(
         "cut_count": len(cut_prev_frames),
         "segment_count": len(cut_prev_frames) + 1,
     }
+    if additions is not None:
+        metadata.update(piece_frames=piece_frames, added_cut_prev_frames=additions)
     out_path.with_suffix(".metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -279,6 +306,7 @@ def main(argv: list[str] | None = None) -> None:
         args.input_kind,
         args.single_jump_events_only,
         args.max_duration_frames,
+        allow_empty=args.piece_frames is not None,
     )
     if args.extra_cut_prev_frame:
         before = len(cut_prev_frames)
@@ -292,7 +320,30 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(
             f"Cut frames must be between 0 and {frame_count - 2}; got {invalid_cuts}"
         )
-    write_segments(out, video, frame_count, fps, duration_s, cut_prev_frames)
+    additions = None
+    if args.piece_frames is not None:
+        if args.input_kind != "cut-review":
+            raise ValueError("--piece-frames requires --input-kind cut-review")
+        with jumps.open(newline="") as stream:
+            rejected = {
+                int(r["prev_frame_idx"])
+                for r in csv.DictReader(stream)
+                if r["keep"].strip().casefold() in {"0", "false", "no", "n", ""}
+            }
+        additions = interior_cuts(cut_prev_frames, frame_count, args.piece_frames, rejected)
+        cut_prev_frames = sorted(cut_prev_frames + additions)
+        if not cut_prev_frames:
+            raise ValueError("No detected or interior boundaries to order")
+    write_segments(
+        out,
+        video,
+        frame_count,
+        fps,
+        duration_s,
+        cut_prev_frames,
+        additions=additions,
+        piece_frames=args.piece_frames,
+    )
     print(f"video frames: {frame_count}")
     print(f"selected cuts: {len(cut_prev_frames)}")
     print(f"wrote segments: {out}")

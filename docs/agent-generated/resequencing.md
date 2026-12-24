@@ -2,6 +2,30 @@
 
 The `hive_video.resequence` package repairs shuffled hive videos by detecting visual discontinuities, turning those discontinuities into source segments, ordering the segments, and rendering a captioned review video. The [package interface](package-interface.md) describes `hive-video resequence` and Python access. Cluster workers invoke these installed modules directly with `python -m`.
 
+## Matrix ordering for the 2019 recordings
+
+The explicit `edmond-2019-v2` profile is experimental. From this checkout, choose a fresh run directory and a 25 fps source. For example, the following command runs locally on a test recording.
+
+```bash
+uv run --locked --extra resequence hive-video resequence run \
+  --video source.mp4 --out-dir work/matrix-test --profile edmond-2019-v2
+```
+
+For the Python API, use `run_resequence(video, out_dir, profile="edmond-2019-v2")`. A run stops at `manual_review_required` if any join needs review. Inspect the green-flash roll and the scores before using [the approval workflow](package-interface.md#automatic-resequencing-working-checkout-awaiting-release). If a join is wrong, correct the cuts or order in a fresh staged run. A new approval must cover the corrected files.
+
+| File | What to check |
+| --- | --- |
+| `segments/segments.metadata.json` | `added_cut_prev_frames` lists the zero-based raw frames immediately before additional cuts. Check these against the original `qc/cut_review.proposed.csv`. Segment IDs can change. |
+| `order/global_order.csv` and `order/metadata.json` | One complete path. Initial cycle sizes include the dummy in the first cycle. Multiple cycles require extra constraints. A timeout leaves the run failed. |
+| `order/ranked_edges.csv` | All candidate means across 100 frame pairs per directed edge, at width 96. |
+| `review/auto_qc.join_scores.csv` | The width-128 direct score, successor and predecessor alternatives, lag-ten score, matrix mean, rise and advisory gap. Blank gap means unknown. |
+| `review/auto_qc.summary.json` | Each `adjacency` entry contains the full 10 × 10 matrix. Cell [0][0] compares the last frame with the first. Rows go backward in the outgoing piece and columns forward in the incoming piece. |
+| `output/resequenced.archival.frame_mapping.csv` | Every raw frame is mapped once, including the last source ordinal. Estimated gaps never insert frames or correct the clock. |
+
+V2 examines exact multiples of 1,800 frames from the start of each detected segment. A new boundary lets the optimizer separate shuffled pieces or place continuous ones back together. An explicit `keep=0` veto is preserved. Nonmultiples can still hide missed cuts. A segment under ten frames, undecodable video, invalid calibration or incorrect coverage stops processing. The profile uses a fresh output and cannot resume old parts.
+
+For explicit stages, use the exact argument lists recorded under `commands` in `run.json`. V2 adds `--source-ordinals` for detection, `--allow-empty` for cut preparation, `--piece-frames 1800` for building segments, and `--signature cross --window-frames 10 --top-k 0 --solver-time-limit-s 120` for ordering. Pass `order/global_order.csv` to QC, review and rendering. Both QC and rendering require `--all-source-frames`. See [HV-R005](METHODS.md#hv-r005--recover-missed-cuts-and-test-one-complete-path) for calibration limits. The older scheduled launchers below retain their original settings.
+
 ## Quickstart
 
 Run the cluster commands from the `hive_video/` checkout on Sol. The default arrays process the established Start 04 side 1 and Start 47 sides 0 and 1 videos. Each `sbatch` below is a separate job: wait for it to succeed before submitting the next stage.
