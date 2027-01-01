@@ -89,7 +89,7 @@ The command detects cuts, orders segments, and checks joins. An automatic pass w
 hive-video resequence finish --out-dir work/example_01 --reviewer "Your name" --note "What you checked"
 ```
 
-With `--profile edmond-2019-v2`, add `--tracks` and a folder of published bee tracking to check the order against the tracked bees before rendering. The captions and frame map then carry the date, time and tracking frame, and a black frame stands for each image the camera skipped. An order that the tracking does not confirm is not rendered. See [clock time from the bee tracking](resequencing.md#clock-time-from-the-bee-tracking). In Python, pass `tracks=` to `run_resequence`, and call it under `if __name__ == "__main__":` in a script, because this stage starts worker processes.
+With `--profile edmond-2019-v2`, add `--tracks` and a folder of published bee tracking to check the order against the tracked bees before rendering. The captions and frame map then carry the date, time and tracking frame, and a black frame stands for each image the camera skipped. An order that the tracking does not confirm is not rendered. See [clock time from the bee tracking](resequencing.md#clock-time-from-the-bee-tracking). In Python, pass `tracks=` to `run_resequence`, and call it under `if __name__ == "__main__":` in a script, because this stage starts worker processes. To give both sides of a recording the same length, use `run --hold` for each and then `render-run --other-side`.
 
 Python calls use the same path:
 

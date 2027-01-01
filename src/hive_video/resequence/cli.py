@@ -86,6 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "stage",
         choices=(
             "run",
+            "render-run",
             "finish",
             "detect",
             "summarize",
@@ -105,7 +106,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("stage_args", nargs=argparse.REMAINDER, help="Arguments for that stage.")
     args = parser.parse_args(argv)
     try:
-        if args.stage in {"run", "finish"}:
+        if args.stage in {"run", "render-run", "finish"}:
             from .workflow import main as run
             return run([args.stage, *args.stage_args])
         elif args.stage == "detect":

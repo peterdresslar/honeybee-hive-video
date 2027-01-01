@@ -173,6 +173,14 @@ def clock_time(clock: float, first_day: int) -> str:
     return (TRACKING_DAY_0 + moment).isoformat(timespec="milliseconds")
 
 
+def clock_row(index: int, raw: int, value: float, first_day: int) -> list[Any]:
+    """One row of the frame clock. A black frame has ``raw`` -1 and no source frame."""
+    day, frame = divmod(math.floor(value), CLOCK_FRAMES_PER_DAY)
+    blank = raw < 0
+    time = clock_time(value, first_day)
+    return [index, "" if blank else raw, first_day + day, frame, time, int(blank)]
+
+
 def write_frame_clock(path: Path, source: np.ndarray, clock: np.ndarray, first_day: int) -> None:
     """Write one row per output frame. ``tracking_frame`` starts again at zero every midnight."""
     partial = path.with_suffix(f"{path.suffix}.partial")
@@ -180,10 +188,7 @@ def write_frame_clock(path: Path, source: np.ndarray, clock: np.ndarray, first_d
         writer = csv.writer(handle)
         writer.writerow(FRAME_CLOCK_FIELDS)
         for index, (raw, value) in enumerate(zip(source.tolist(), clock.tolist(), strict=True)):
-            day, frame = divmod(math.floor(value), CLOCK_FRAMES_PER_DAY)
-            blank = raw < 0
-            time = clock_time(value, first_day)
-            writer.writerow([index, "" if blank else raw, first_day + day, frame, time, int(blank)])
+            writer.writerow(clock_row(index, raw, value, first_day))
     partial.replace(path)
 
 
@@ -202,3 +207,47 @@ def read_frame_clock(report_path: Path, video: Path) -> list[dict[str, str]]:
     if not rows or list(rows[0]) != FRAME_CLOCK_FIELDS:
         raise ValueError(f"Expected columns {FRAME_CLOCK_FIELDS} in {path}")
     return rows
+
+
+def _ends(report: dict[str, Any]) -> tuple[float, float]:
+    """Clock values of the first and last image, counted from day 0."""
+    formula, zero = report["formula"], dt.datetime.fromisoformat(report["formula"]["clock_zero"])
+    first, last = formula["stretches"][0], formula["stretches"][-1]
+    start = (zero - TRACKING_DAY_0).days * CLOCK_FRAMES_PER_DAY
+    return start + first["c"], start + last["c"] + formula["rate"] * (report["images"] - 1)
+
+
+def end_rows(
+    report_path: Path, rows: list[dict[str, str]], other_path: Path
+) -> list[dict[str, str]]:
+    """Black frames that bring this side to the length of the other side of the recording.
+
+    The two cameras take turns, so one of them can stop an image earlier. Frame n must show the same
+    moment on both sides, to within one image, at the start and at the end. ``rows`` come from
+    ``read_frame_clock``. Returns no rows for the longer side.
+    """
+    report, other = (json.loads(p.read_text()) for p in (report_path, other_path))
+    names = [Path(r["inputs"]["video"]["path"]).name for r in (report, other)]
+    if names[0] == names[1] or len({n.replace("_side1_", "_side0_") for n in names}) != 1:
+        raise ValueError(f"Expected the two sides of one recording, got {' and '.join(names)}")
+    other_rows = read_frame_clock(other_path, Path(other["inputs"]["video"]["path"]))
+    count = len(other_rows) - len(rows)
+    rate, other_rate = report["formula"]["rate"], other["formula"]["rate"]
+    (start, end), (other_start, other_end) = _ends(report), _ends(other)
+    # Extend the shorter side before comparing the ends.
+    apart = other_end - end - (count * rate if count > 0 else count * other_rate)
+    for where, difference in (("start", other_start - start), ("end", apart)):
+        if abs(difference) >= 1:
+            raise ValueError(
+                f"The two sides are {abs(difference) / CLOCK_FRAMES_PER_SECOND:.2f} s apart at the "
+                f"{where}, more than one image, so equal frame numbers would not show one moment"
+            )
+    return [
+        {
+            field: str(value)
+            for field, value in zip(
+                FRAME_CLOCK_FIELDS, clock_row(len(rows) + k, -1, end + rate * (k + 1), 0), strict=True
+            )
+        }
+        for k in range(count)
+    ]

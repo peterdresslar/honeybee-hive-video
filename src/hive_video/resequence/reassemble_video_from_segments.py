@@ -16,7 +16,7 @@ import numpy as np
 
 from hive_video._binaries import resolve_binary
 
-from .frame_clock import CLOCK_FIELDS, FRAME_CLOCK_FIELDS, read_frame_clock
+from .frame_clock import CLOCK_FIELDS, FRAME_CLOCK_FIELDS, end_rows, read_frame_clock
 
 INCOMPLETE_EXIT_CODE = 75
 MAPPING_FIELDS = [
@@ -70,6 +70,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "clock.json from the clock stage. Puts the date, time and tracking frame in the "
             "caption and the frame map, and adds a black frame for each image the camera "
             "skipped. Requires --all-source-frames."
+        ),
+    )
+    parser.add_argument(
+        "--other-clock",
+        type=Path,
+        default=None,
+        help=(
+            "clock.json of the other side of the recording. If that side is longer, black frames "
+            "at the end make both the same length. Requires --clock."
         ),
     )
     parser.add_argument(
@@ -159,6 +168,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--all-source-frames requires fresh output without --overwrite")
     elif args.clock is not None:
         parser.error("--clock requires --all-source-frames")
+    if args.other_clock is not None and args.clock is None:
+        parser.error("--other-clock requires --clock")
     return args
 
 
@@ -410,7 +421,9 @@ def group_clock_rows(
     return grouped
 
 
-def clock_caption(row: dict[str, str], segment_id: int) -> str:
+def clock_caption(
+    row: dict[str, str], segment_id: int, black: str = "image missing"
+) -> str:
     """Date and time to a tenth of a second, then the numbers that locate the frame.
 
     Numbers have a fixed width, so that the text stays still from frame to frame.
@@ -419,7 +432,7 @@ def clock_caption(row: dict[str, str], segment_id: int) -> str:
     tracking, output = int(row["tracking_frame"]), int(row["output_frame_idx"])
     numbers = f"tracking {tracking:06d}   frame {output:06d}"
     if row["blank"] == "1":
-        return f"{moment}   {numbers}   image missing"
+        return f"{moment}   {numbers}   {black}"
     source = int(row["source_frame_idx"])
     return f"{moment}   {numbers}   raw {source:06d}   segment {segment_id:03d}"
 
@@ -619,6 +632,7 @@ def write_metadata(
     final_mapping_written: bool,
     started_at: float,
     black_frame_count: int,
+    end_frame_count: int,
 ) -> None:
     elapsed_s = time.monotonic() - started_at
     completed_parts = [row for row in part_rows if row["status"] == "done"]
@@ -664,6 +678,9 @@ def write_metadata(
     if args.clock is not None:
         metadata["clock"] = str(args.clock.expanduser().resolve())
         metadata["black_frame_count"] = black_frame_count
+    if args.other_clock is not None:
+        metadata["other_clock"] = str(args.other_clock.expanduser().resolve())
+        metadata["black_frames_at_end"] = end_frame_count
     partial = path.with_suffix(f"{path.suffix}.partial")
     partial.write_text(json.dumps(metadata, indent=2) + "\n")
     partial.replace(path)
@@ -722,10 +739,15 @@ def main(argv: list[str] | None = None) -> int:
             if artifact.exists() or artifact.is_symlink():
                 raise FileExistsError(f"Choose a fresh render output, found {artifact}")
     clock_rows = clock = None
+    ending: list[dict[str, str]] = []
     mapping_fields = MAPPING_FIELDS
     if args.clock is not None:
-        clock_rows = read_frame_clock(args.clock.expanduser().resolve(), source_video)
+        clock_path = args.clock.expanduser().resolve()
+        clock_rows = read_frame_clock(clock_path, source_video)
         clock = group_clock_rows(clock_rows, segments, order)
+        if args.other_clock is not None:
+            ending = end_rows(clock_path, clock_rows, args.other_clock.expanduser().resolve())
+            clock_rows = clock_rows + ending
         mapping_fields = [*MAPPING_FIELDS, *CLOCK_FIELDS]
     parts_dir.mkdir(parents=True, exist_ok=not args.all_source_frames)
     write_order(order_path, order)
@@ -776,6 +798,8 @@ def main(argv: list[str] | None = None) -> int:
                     for segment in part_segments
                     for source_idx in range(segment["start_frame_idx"], segment["end_frame_idx"] + 1)
                 )
+            last_part = part_index == len(part_chunks) - 1
+            part_frame_count += len(ending) if last_part else 0
             part_video = parts_dir / f"part_{part_index:04d}.mp4"
             part_mapping = parts_dir / f"part_{part_index:04d}.frame_mapping.csv"
             order_start = part_order[0]["order"]
@@ -823,6 +847,27 @@ def main(argv: list[str] | None = None) -> int:
                     partial_mapping, mapping_fields
                 )
                 local_output_frame_idx = output_frame_idx
+
+                def write_black(row: dict[str, str], caption: str, index: int) -> None:
+                    writer.write(
+                        draw_caption(
+                            np.zeros((out_height, out_width, 3), np.uint8),
+                            caption,
+                            args.caption_height,
+                            args.caption_font_scale,
+                            args.caption_thickness,
+                        )
+                    )
+                    time_s = index / args.fps
+                    mapping_writer.writerow(
+                        {
+                            "output_frame_idx": index,
+                            "output_time_s": f"{time_s:.6f}",
+                            "output_time_mmss": seconds_to_mmss(time_s),
+                            **{field: row[field] for field in CLOCK_FIELDS},
+                        }
+                    )
+
                 try:
                     for order_row in part_order:
                         segment_order = order_row["order"]
@@ -874,24 +919,8 @@ def main(argv: list[str] | None = None) -> int:
                             if clock is not None:
                                 *black_rows, clock_row = clock[source_frame_idx]
                                 for black_row in black_rows:
-                                    writer.write(
-                                        draw_caption(
-                                            np.zeros_like(frame),
-                                            clock_caption(black_row, segment_id),
-                                            args.caption_height,
-                                            args.caption_font_scale,
-                                            args.caption_thickness,
-                                        )
-                                    )
-                                    black_time_s = local_output_frame_idx / args.fps
-                                    mapping_writer.writerow(
-                                        {
-                                            "output_frame_idx": local_output_frame_idx,
-                                            "output_time_s": f"{black_time_s:.6f}",
-                                            "output_time_mmss": seconds_to_mmss(black_time_s),
-                                            **{field: black_row[field] for field in CLOCK_FIELDS},
-                                        }
-                                    )
+                                    caption = clock_caption(black_row, segment_id)
+                                    write_black(black_row, caption, local_output_frame_idx)
                                     local_output_frame_idx += 1
                             output_time_s = local_output_frame_idx / args.fps
                             source_time_s = source_frame_idx / args.fps
@@ -929,6 +958,10 @@ def main(argv: list[str] | None = None) -> int:
                                 }
                             )
                             local_output_frame_idx += 1
+                    for black_row in ending if last_part else []:
+                        caption = clock_caption(black_row, segment_id, "recording ended")
+                        write_black(black_row, caption, local_output_frame_idx)
+                        local_output_frame_idx += 1
                 finally:
                     mapping_file.close()
                     writer.release()
@@ -1026,6 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         final_mapping_written,
         started_at,
         sum(row["blank"] == "1" for row in clock_rows or []),
+        len(ending),
     )
     if final_video_written:
         print(f"wrote video: {out}")

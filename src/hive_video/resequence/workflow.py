@@ -293,9 +293,23 @@ def _check_source(manifest: dict) -> None:
         raise ValueError(f"Source video changed during the run: {source['path']}")
 
 
-def _render(root: Path, manifest: dict, approval: Path | None = None) -> dict:
+def _other_clock(manifest: dict, other_side: Path | None) -> Path | None:
+    if other_side is None:
+        return None
+    if not manifest.get("tracks"):
+        raise ValueError("Matching the other side needs a run with tracks")
+    other = Path(other_side).expanduser().resolve()
+    _check_clock(other)
+    return other / "clock/clock.json"
+
+
+def _render(
+    root: Path, manifest: dict, approval: Path | None = None, other_clock: Path | None = None
+) -> dict:
     _check_source(manifest)
     command = list(manifest["commands"]["render"])
+    if other_clock is not None:
+        command += ["--other-clock", str(other_clock)]
     if approval is not None:
         command += ["--qc-approval", str(approval)]
     _stage(command, root / "stages.log")
@@ -319,7 +333,12 @@ def _record_failure(root: Path, manifest: dict, error: BaseException) -> None:
 
 
 def run_resequence(
-    video: Path, out_dir: Path, *, profile: str, tracks: Path | None = None
+    video: Path,
+    out_dir: Path,
+    *,
+    profile: str,
+    tracks: Path | None = None,
+    hold: bool = False,
 ) -> dict:
     """Run to a validated render or a manual-review stop, in a new directory.
 
@@ -327,6 +346,8 @@ def run_resequence(
     ``tracks`` is a folder with the published bee tracking. With it, the order must also match the
     tracked bees, and the render gets clock times and a black frame for each image the camera
     skipped (HV-R006). It needs ``edmond-2019-v2``.
+    ``hold`` stops with status ``ready_to_render`` before the render. Once both sides of a recording
+    are there, ``render_run`` gives them the same length.
     Returns a run manifest with ``status``, ``video`` and ``review_video`` paths.
     A manual-review stop is a normal return; computation failures raise.
     Source cuts remain unreviewed, even if joins pass or are manually approved.
@@ -410,6 +431,11 @@ def run_resequence(
             _stage(commands["clock"], root / "stages.log")
             _check_source(manifest)
             _check_clock(root)
+        if decision == "auto_pass" and hold:
+            manifest.update(status="ready_to_render", artifacts=_artifacts(root))
+            _write_manifest(root, manifest)
+            print(f"Ready to render: {root}")
+            return manifest
         if decision == "auto_pass":
             return _render(root, manifest)
         _stage(commands["review"], root / "stages.log")
@@ -429,35 +455,61 @@ def run_resequence(
         raise
 
 
-def approve_resequence(out_dir: Path, *, reviewer: str, note: str) -> dict:
-    """After watching every flagged join, record approval and finish the render.
-
-    This approves the unchanged joins only. A bad join needs correction through
-    the staged tools; this function neither edits nor recalculates an order.
-    """
-    from .diagnostics.approve_manual_join_qc import create_approval
-
-    if not reviewer.strip() or not note.strip():
-        raise ValueError("Supply a nonempty reviewer and note describing your join review")
-    root = Path(out_dir).expanduser().resolve()
+def _load_run(root: Path, status: str, decision: str) -> dict:
+    """Manifest of a run that stopped before its render, if nothing has changed since."""
     manifest = json.loads((root / "run.json").read_text())
-    if manifest["status"] != "manual_review_required":
-        raise ValueError(f"Expected manual_review_required; got {manifest['status']!r}")
+    if manifest["status"] != status:
+        raise ValueError(f"Expected {status}; got {manifest['status']!r}")
     video = Path(manifest["source"]["path"])
     _check_source(manifest)
     tracks = Path(manifest["tracks"]) if manifest.get("tracks") else None
     if manifest["commands"] != _commands(video, root, manifest["profile"], tracks):
         raise ValueError(f"Run settings or location changed: {root}")
     if manifest["artifacts"] != _artifacts(root):
-        raise ValueError(f"Run artifacts changed; the saved review is stale: {root}")
-    if _validate_qc(root, video, manifest["profile"]) != "manual_review_required":
-        raise ValueError("The current QC report no longer requests manual review")
+        raise ValueError(f"Run artifacts changed; the saved results are stale: {root}")
+    if _validate_qc(root, video, manifest["profile"]) != decision:
+        raise ValueError(f"The current QC report no longer says {decision}")
     if (root / "output").exists():
         raise FileExistsError(f"Unexpected rendering output already exists: {root / 'output'}")
+    return manifest
+
+
+def render_run(out_dir: Path, *, other_side: Path | None = None) -> dict:
+    """Render a run that was held before its render.
+
+    ``other_side`` is the run folder of the recording's other side, after its clock stage. If that
+    side is longer, black frames at the end bring this one to the same length.
+    """
+    root = Path(out_dir).expanduser().resolve()
+    manifest = _load_run(root, "ready_to_render", "auto_pass")
+    other_clock = _other_clock(manifest, other_side)
+    try:
+        return _render(root, manifest, other_clock=other_clock)
+    except (Exception, KeyboardInterrupt) as error:
+        _record_failure(root, manifest, error)
+        raise
+
+
+def approve_resequence(
+    out_dir: Path, *, reviewer: str, note: str, other_side: Path | None = None
+) -> dict:
+    """After watching every flagged join, record approval and finish the render.
+
+    This approves the unchanged joins only. A bad join needs correction through
+    the staged tools; this function neither edits nor recalculates an order.
+    ``other_side`` is as in ``render_run``.
+    """
+    from .diagnostics.approve_manual_join_qc import create_approval
+
+    if not reviewer.strip() or not note.strip():
+        raise ValueError("Supply a nonempty reviewer and note describing your join review")
+    root = Path(out_dir).expanduser().resolve()
+    manifest = _load_run(root, "manual_review_required", "manual_review_required")
+    other_clock = _other_clock(manifest, other_side)
     approval = root / "review/manual_approval.json"
     try:
         create_approval(root / "review/auto_qc.summary.json", approval, reviewer, note)
-        return _render(root, manifest, approval)
+        return _render(root, manifest, approval, other_clock)
     except (Exception, KeyboardInterrupt) as error:
         _record_failure(root, manifest, error)
         raise
@@ -477,15 +529,34 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Folder with the bee tracking, to check the order and add clock times.",
     )
+    run.add_argument(
+        "--hold",
+        action="store_true",
+        help="Stop before the render, so that both sides can get the same length.",
+    )
+    held = subparsers.add_parser("render-run", help="Render a run that was held.")
+    held.add_argument("--out-dir", type=Path, required=True)
     finish = subparsers.add_parser(
         "finish", help="Approve the reviewed joins and finish rendering."
     )
     finish.add_argument("--out-dir", type=Path, required=True)
     finish.add_argument("--reviewer", required=True)
     finish.add_argument("--note", required=True)
+    for command in (held, finish):
+        command.add_argument(
+            "--other-side",
+            type=Path,
+            help="Run folder of the other side. Adds black frames if that side is longer.",
+        )
     args = parser.parse_args(argv)
     if args.command == "run":
-        run_resequence(args.video, args.out_dir, profile=args.profile, tracks=args.tracks)
+        run_resequence(
+            args.video, args.out_dir, profile=args.profile, tracks=args.tracks, hold=args.hold
+        )
+    elif args.command == "render-run":
+        render_run(args.out_dir, other_side=args.other_side)
     else:
-        approve_resequence(args.out_dir, reviewer=args.reviewer, note=args.note)
+        approve_resequence(
+            args.out_dir, reviewer=args.reviewer, note=args.note, other_side=args.other_side
+        )
     return 0

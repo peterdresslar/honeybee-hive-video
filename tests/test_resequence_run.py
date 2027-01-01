@@ -170,7 +170,7 @@ class AutomaticResequenceRunTests(unittest.TestCase):
     def run_fixture(self) -> dict:
         return workflow.run_resequence(self.video, self.out_dir, profile="edmond-2019-v1")
 
-    def tracked_fixture(self) -> dict:
+    def tracked_fixture(self, hold: bool = False) -> dict:
         """The matrix profile with tracking. The mocked stages also write its order file."""
         video = self.root / "start04__20190609_235950_side0_top.mp4"
         self.video = self.video.rename(video) if self.video.exists() else video
@@ -192,7 +192,11 @@ class AutomaticResequenceRunTests(unittest.TestCase):
 
         cli.main.side_effect = matrix_stage
         return workflow.run_resequence(
-            self.video, self.out_dir, profile="edmond-2019-v2", tracks=self.root / "tracks"
+            self.video,
+            self.out_dir,
+            profile="edmond-2019-v2",
+            tracks=self.root / "tracks",
+            hold=hold,
         )
 
     def manual_fixture(self) -> dict:
@@ -223,6 +227,33 @@ class AutomaticResequenceRunTests(unittest.TestCase):
         self.assertIn("clock/clock.json", result["artifacts"])
         self.assertEqual(result["tracks"], str(self.root / "tracks"))
         self.assertIn("h5py", result["software"]["packages"])
+
+    def test_held_run_renders_later_to_the_length_of_the_other_side(self) -> None:
+        self.assertEqual(self.tracked_fixture(hold=True)["status"], "ready_to_render")
+        self.assertEqual(self.calls[-1][0], "clock")
+        other = self.root / "other"
+        self.write(other / "clock/clock.json", '{"decision": "not_confirmed", "reasons": ["x"]}')
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "did not confirm"):
+            workflow.render_run(self.out_dir, other_side=other)
+        self.assertEqual(self.calls, [])
+        self.write(other / "clock/clock.json", '{"decision": "confirmed", "reasons": []}')
+        result = workflow.render_run(self.out_dir, other_side=other)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([argv[0] for argv in self.calls], ["render", "compress"])
+        self.assertEqual(
+            self.argument(self.calls[0], "--other-clock"), other / "clock/clock.json"
+        )
+        with self.assertRaisesRegex(ValueError, "Expected ready_to_render"):
+            workflow.render_run(self.out_dir)
+
+    def test_held_run_refuses_changed_results(self) -> None:
+        self.tracked_fixture(hold=True)
+        self.write(self.out_dir / "clock/clock.json", '{"decision": "confirmed"}')
+        self.calls.clear()
+        with self.assertRaisesRegex(ValueError, "changed"):
+            workflow.render_run(self.out_dir)
+        self.assertEqual(self.calls, [])
 
     def test_order_that_tracking_contradicts_is_never_rendered(self) -> None:
         self.clock_decision = "not_confirmed"

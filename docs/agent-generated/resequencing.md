@@ -56,7 +56,21 @@ Caption numbers are padded with zeros to a fixed width, with or without a clock,
 | --- | --- |
 | `tracking_day`, `tracking_frame` | The tracking file and its `framenum`. The frame number starts again at 0 every midnight. |
 | `clock_time` | Local date and time, cut to milliseconds. |
-| `blank` | 1 for a black frame that stands for an image the camera skipped. It has no source frame or segment. Leave these out of training clips and motion measurements. |
+| `blank` | 1 for a black frame, which stands for an image the camera skipped or fills the end of the shorter side. It has no source frame or segment. Leave these out of training clips and motion measurements. |
+
+To give both sides of a recording the same length, hold each run before its render, then render each with the other's clock. The shorter side then ends with black frames captioned `recording ended`. Equal frame numbers show the same moment on both sides, to within one image.
+
+```bash
+# Once for each side
+uv run --no-sync hive-video resequence run --hold --profile edmond-2019-v2 \
+  --video start04__20190609_175013_side0_top.mp4 \
+  --tracks work/tracking-2019 --out-dir work/start04-side0
+# When both are ready
+uv run --no-sync hive-video resequence render-run --out-dir work/start04-side0 --other-side work/start04-side1
+uv run --no-sync hive-video resequence render-run --out-dir work/start04-side1 --other-side work/start04-side0
+```
+
+A side with flagged joins stops for review as usual. Give `finish` the same `--other-side`.
 
 Read times from the map. Do not divide a frame number by three, which runs 88 s fast by the end of Start 04.
 

@@ -24,7 +24,7 @@ class CompleteRenderTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        self.video = self.root / "source.mp4"
+        self.video = self.root / "start04__20190609_175013_side0_top.mp4"
         writer = cv2.VideoWriter(str(self.video), cv2.VideoWriter_fourcc(*"mp4v"), 25, (64, 64))
         self.assertTrue(writer.isOpened())
         try:
@@ -107,6 +107,12 @@ class CompleteRenderTests(unittest.TestCase):
             "decision": decision,
             "reasons": [] if decision == "confirmed" else ["1 of 3 pieces do not match"],
             "inputs": {"video": input_fingerprint(self.video, hash_contents=False)},
+            "images": len(source),
+            "formula": {
+                "clock_zero": "2019-06-09T00:00:00",
+                "rate": fit["rate"],
+                "stretches": [{"first_image": s["first"], "c": s["c"]} for s in fit["stretches"]],
+            },
             "frame_clock": {"file": table.name, "sha256": sha256_file(table)},
         }
         path = self.root / "clock.json"
@@ -155,6 +161,72 @@ class CompleteRenderTests(unittest.TestCase):
         self.assertEqual(len(brightness), 8)
         for value, raw in zip(brightness, [0, 1, 4, None, None, 5, 2, 3], strict=True):
             self.assertAlmostEqual(value, 0 if raw is None else 30 + 40 * raw, delta=15)
+
+    def write_other_clock(self, images: int, c: float, name="_side1_") -> Path:
+        """A steady clock for the other side of the recording."""
+        folder = self.root / f"other{images}"
+        folder.mkdir(exist_ok=True)
+        video = folder / self.video.name.replace("_side0_", name)
+        video.write_bytes(b"the other side")
+        fit = {"rate": 0.999, "stretches": [{"first": 0, "c": c}]}
+        table = folder / "frame_clock.csv"
+        frame_clock.write_frame_clock(
+            table, *frame_clock.number_frames(np.arange(images), fit), first_day=4
+        )
+        report = {
+            "decision": "confirmed",
+            "reasons": [],
+            "inputs": {"video": input_fingerprint(video, hash_contents=False)},
+            "frame_clock": {"file": table.name, "sha256": sha256_file(table)},
+            "images": images,
+            "formula": {
+                "clock_zero": "2019-06-09T00:00:00",
+                "rate": 0.999,
+                "stretches": [{"first_image": 0, "c": c}],
+            },
+        }
+        path = folder / "clock.json"
+        path.write_text(json.dumps(report))
+        return path
+
+    def test_shorter_side_ends_with_black_frames(self):
+        """This side has 8 frames with its gap. The other has 10 and starts 0.16 s later."""
+        other = self.write_other_clock(10, 242_990.68)
+        argv = [*self.argv, "--clock", str(self.write_clock()), "--other-clock", str(other)]
+        with mock.patch.object(renderer, "draw_caption", wraps=renderer.draw_caption) as draw:
+            self.assertEqual(renderer.main(argv), 0)
+        captions = [call.args[1] for call in draw.call_args_list]
+        self.assertEqual(
+            captions[-2:],
+            [
+                "2019-06-09 22:29:59.3   tracking 242998   frame 000008   recording ended",
+                "2019-06-09 22:29:59.7   tracking 242999   frame 000009   recording ended",
+            ],
+        )
+        with self.out.with_suffix(".frame_mapping.csv").open(newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([row["blank"] for row in rows], list("0001100011"))
+        self.assertEqual([row["source_frame_idx"] for row in rows[-2:]], ["", ""])
+        metadata = json.loads(self.out.with_suffix(".metadata.json").read_text())
+        self.assertEqual((metadata["output_frame_count"], metadata["black_frame_count"]), (10, 4))
+        self.assertEqual(metadata["black_frames_at_end"], 2)
+        self.assertEqual(renderer.video_frame_count(self.out), 10)
+
+    def test_longer_side_stays_as_it_is(self):
+        other = self.write_other_clock(7, 242_990.68)
+        argv = [*self.argv, "--clock", str(self.write_clock()), "--other-clock", str(other)]
+        self.assertEqual(renderer.main(argv), 0)
+        self.assertEqual(renderer.video_frame_count(self.out), 8)
+
+    def test_sides_that_show_different_moments_are_refused(self):
+        clock = str(self.write_clock())
+        for other, message in (
+            (self.write_other_clock(10, 242_991.68), "0.49 s apart at the start"),
+            (self.write_other_clock(9, 242_990.68, "_side0_"), "two sides of one recording"),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                renderer.main([*self.argv, "--clock", clock, "--other-clock", str(other)])
+            self.assertFalse(self.out.exists())
 
     def test_a_clock_must_confirm_exactly_this_render(self):
         for clock, message in (
