@@ -49,13 +49,16 @@ from .frame_clock import (
     clock_at,
 )
 
-METHOD_NAME, METHOD_VERSION = "bee_tracking_clock", "1.0"
+METHOD_NAME, METHOD_VERSION = "bee_tracking_clock", "1.1"
 WINDOW, STRIDE = 6, 250  # images per window, and between window starts
 PIECE = 1800  # images checked together: ten minutes, the archive's shuffled unit
 SHORTEST_PIECE = 250  # a shorter rest joins the piece before it
 SEARCH = (-450, 120)  # clock frames to try around three images per second
 CAP = 15  # px, bees further than this from any tag all count the same
 HIT = 5  # px, a bee this close to a tag counts as matched
+CLEAR = 2  # px, a clear match beats every other offset by more than this
+MOVING = 40  # sightings of moving bees a window needs to count for or against a piece
+PLACE_STEP = 3  # clock frames between the places tried when a piece is searched for
 TOP_VIEW = 3100  # tracking px, the top cameras see y up to about 3,020
 LEAPS_TO_WATCH = 20
 
@@ -646,21 +649,23 @@ def describe_gaps(
 
 def judge(
     pieces: list[tuple[int, int]],
+    moved: list[int],
     off_by: dict[int, int | None],
+    counted: set[int],
     gaps: list[dict[str, Any]],
 ) -> tuple[list[bool], list[str]]:
     """Decide for each piece whether the tracking confirms its place, and give reasons if not.
 
-    ``off_by`` holds each window's distance from the formula in clock frames. A piece needs one
-    window within a frame of the formula and may have one that is not. If the two windows at either
-    end agree on another offset, the camera paused too close to the end for the fit to place it.
+    ``moved`` says how far from the formula the search of all loaded days puts each piece, and
+    ``off_by`` how far each window is, both in clock frames. A piece must be found where it is. One
+    of its ``counted`` windows may be more than a frame off. The others match at random when few
+    bees move, as at night, and say nothing. If the two windows at either end agree on another
+    offset, the camera paused too close to the end for the fit to place it.
     """
     confirmed = []
-    for first, last in pieces:
-        near = [
-            off is not None and abs(off) <= 1 for i, off in off_by.items() if first <= i <= last
-        ]
-        confirmed.append(any(near) and near.count(False) <= 1)
+    for (first, last), distance in zip(pieces, moved, strict=True):
+        bad = sum(abs(off_by[i]) > 1 for i in counted if first <= i <= last)
+        confirmed.append(abs(distance) <= PLACE_STEP and bad <= 1)
     reasons, off = [], list(off_by.values())
     if wrong := confirmed.count(False):
         reasons.append(f"{wrong} of {len(pieces)} pieces do not match the tracking where they are")
@@ -795,7 +800,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
         jobs = [(folder, window, start + i) for i, window in tags.items()]
         found = dict(zip(tags, pool.map(_offset, jobs, chunksize=4), strict=True))
-        clear = [i for i, r in found.items() if r and r["rival"] - r["distance"] > 2]
+        clear = [i for i, r in found.items() if r and r["rival"] - r["distance"] > CLEAR]
         middle = np.array(clear, dtype=int) + WINDOW // 2
         measured = np.array([found[i]["offset"] for i in clear], dtype=int)
         fit = frame_clock.fit_clock(middle, start + middle + measured)
@@ -819,7 +824,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     clock = np.floor(clock_at(fit, images)).astype(int)
     expected = {i: int(clock[i + WINDOW // 2]) - start - i - WINDOW // 2 for i in tags}
     off_by = {i: r["offset"] - expected[i] if r else None for i, r in found.items()}
-    confirmed, reasons = judge(pieces, off_by, gaps)
+    counted = {i for i in clear if found[i]["moving"] >= MOVING}
+    moved = [
+        value - int(clock[group[0]]) for group, (value, _, _) in zip(inside, placed, strict=True)
+    ]
+    confirmed, reasons = judge(pieces, moved, off_by, counted, gaps)
     if len(watched) < FEWEST_LEAPS:
         reasons.append(
             f"only {len(watched)} times did two images share a tracking frame where the formula "
@@ -837,7 +846,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "checked_image": group[0],
             "time_in_this_order": frame_clock.clock_time(clock[group[0]], first_day),
             "time_by_tracking_alone": frame_clock.clock_time(value, first_day),
-            "clock_difference": value - int(clock[group[0]]),
+            "clock_difference": moved[k],
             "matched_share": round(share_here, 3),
             "best_elsewhere": round(share_elsewhere, 3),
         }
@@ -857,6 +866,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "distance_px": round(r["distance"], 2) if r else "",
                 "next_best_px": round(r["rival"], 2) if r else "",
                 "moving_bees": r["moving"] if r else 0,
+                "counted": int(i in counted),
                 "matched_share": round(r["matched"], 3) if r else "",
                 "bees_per_image": round(r["bees"], 1) if r else "",
             }
@@ -912,12 +922,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "leaps_watched": len(watched),
         "windows": len(windows),
         "windows_with_a_clear_match": len(clear),
+        "windows_counted": len(counted),
+        "windows_counted_off_the_formula": sum(abs(off_by[i]) > 1 for i in counted),
         "windows_matching_exactly": sum(d == 0 for d in distance),
         "windows_within_one_frame": sum(d <= 1 for d in distance),
         "pieces": len(pieces),
         "pieces_confirmed": sum(confirmed),
         "pieces_placed_by_tracking_alone": sum(
-            abs(row["clock_difference"]) <= 3 for row in checked
+            abs(row["clock_difference"]) <= PLACE_STEP for row in checked
         ),
         "median_matched_share": float(np.median([r["matched"] for r in found.values() if r])),
         "median_bees_per_image": float(np.median([r["bees"] for r in found.values() if r])),
@@ -943,7 +955,9 @@ def summarize(report: dict[str, Any], out_dir: Path) -> None:
     )
     print(
         f"{report['windows_matching_exactly']} of {report['windows']} windows match the formula "
-        f"exactly, {report['windows_within_one_frame']} within one frame"
+        f"exactly, {report['windows_within_one_frame']} within one frame. Of the "
+        f"{report['windows_counted']} with enough moving bees and a clear match, "
+        f"{report['windows_counted_off_the_formula']} do not"
     )
     print(
         f"{report['milliseconds_per_image']:.4f} ms per image, so {report['leaps']} images share a "

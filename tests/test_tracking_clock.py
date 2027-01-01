@@ -37,9 +37,7 @@ def make_hive(root: Path) -> dict:
     clock = np.floor(FIRST_C + RATE * instants).astype(int)
 
     source = np.concatenate([np.arange(PIECE) + PIECE * raw for raw in ORDER])
-    writer = cv2.VideoWriter(
-        str(root / NAME), cv2.VideoWriter_fourcc(*"mp4v"), 25, (WIDTH, HEIGHT)
-    )
+    writer = cv2.VideoWriter(str(root / NAME), cv2.VideoWriter_fourcc(*"mp4v"), 25, (WIDTH, HEIGHT))
     for image in np.argsort(source):
         picture = np.full((HEIGHT, WIDTH, 3), 50, np.uint8)
         for x, y in np.rint(path[image]).astype(int).tolist():
@@ -66,7 +64,9 @@ def make_hive(root: Path) -> dict:
             table["axis1"] = np.arange(mine.sum())
             table["block0_items"] = np.array([b"theta"])
             table["block0_values"] = np.zeros((mine.sum(), 1))
-            table["block1_items"] = np.array([b"daynum", b"framenum", b"uid", b"x", b"y", b"camera"])
+            table["block1_items"] = np.array(
+                [b"daynum", b"framenum", b"uid", b"x", b"y", b"camera"]
+            )
             table["block1_values"] = np.column_stack(rows).astype(np.int64)
     return {"source": source, "clock": clock}
 
@@ -147,20 +147,33 @@ class ClockStageTests(unittest.TestCase):
 class JudgeTests(unittest.TestCase):
     PIECES = [(0, 999), (1000, 1999), (2000, 2999)]
 
-    def judge(self, off: list, black_frames: int = 2) -> tuple[list[bool], list[str]]:
+    def judge(
+        self, off: list, black_frames: int = 2, moved: tuple = (1, 0, -2), sparse: tuple = ()
+    ) -> tuple[list[bool], list[str]]:
         gap = {"before_image": 1500, "black_frames": black_frames}
         off_by = dict(zip(range(0, 3000, 250), off, strict=True))
-        return tracking_clock.judge(self.PIECES, off_by, [gap])
+        counted = {i for i, value in off_by.items() if value is not None and i not in sparse}
+        return tracking_clock.judge(self.PIECES, list(moved), off_by, counted, [gap])
 
     def test_windows_beside_leaps_and_one_bad_window_per_piece_are_allowed(self):
         off = [1, 0, 0, 0, 0, -44, 0, 0, None, 0, 0, -1]
         self.assertEqual(self.judge(off), ([True, True, True], []))
 
-    def test_a_piece_without_evidence_or_with_two_bad_windows_is_not_confirmed(self):
-        off = [0, 0, 0, 0, None, None, None, None, 5, 0, 0, 6]
-        confirmed, reasons = self.judge(off)
-        self.assertEqual(confirmed, [True, False, False])
-        self.assertIn("2 of 3 pieces", reasons[0])
+    def test_a_piece_with_two_bad_windows_is_not_confirmed(self):
+        confirmed, reasons = self.judge([0, 0, 0, 0, None, None, None, None, 5, 0, 0, 6])
+        self.assertEqual(confirmed, [True, True, False])
+        self.assertIn("1 of 3 pieces", reasons[0])
+
+    def test_windows_with_few_moving_bees_do_not_count(self):
+        off = [0, 0, 0, 0, -44, 30, 7, -5, 0, 0, 0, 0]
+        self.assertEqual(self.judge(off, sparse=(1000, 1250, 1500, 1750)), ([True] * 3, []))
+
+    def test_a_piece_found_elsewhere_is_not_confirmed_however_quiet_the_hive(self):
+        quiet = tuple(range(0, 3000, 250))
+        for moved in ((0, 4, 0), (0, -1800, 0)):
+            with self.subTest(moved=moved):
+                confirmed, _ = self.judge([0] * 12, moved=moved, sparse=quiet)
+                self.assertEqual(confirmed, [True, False, True])
 
     def test_a_pause_too_close_to_an_end_to_fit_is_reported(self):
         confirmed, reasons = self.judge([0] * 10 + [1, 1])

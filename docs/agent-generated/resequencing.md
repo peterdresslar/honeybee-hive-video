@@ -46,7 +46,7 @@ The video must be a top-camera original with its archive name, because the name 
 | --- | --- |
 | `clock/clock.json` | `decision` is `confirmed` or `not_confirmed` with `reasons`. `formula` turns an image number into a clock time, `gaps` lists each pause, and `tracking_to_video_pixels` places tracked bees on the original image. |
 | `clock/pieces.csv` | One row per piece: whether it is confirmed, and `clock_difference`, how far the tracking alone would move it, in thirds of a second. |
-| `clock/offset.png` | In the lower panel the windows form one flat band that steps up at each pause. Red crosses are windows that do not fit. |
+| `clock/offset.png` | In the lower panel the windows form one flat band that steps up at each pause. Red crosses are windows that do not fit. Scattered ones at night are expected, because few bees move then. `counted` in `windows.csv` says which windows count for or against a piece. |
 | `clock/overlay.png` | Circles from the tracking on one image. They should sit on the tags. |
 | `clock/frame_clock.csv` | The number and time of every frame. Only a confirmed order has one. |
 
