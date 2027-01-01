@@ -24,6 +24,7 @@ class AutomaticResequenceRunTests(unittest.TestCase):
         self.video.write_bytes(b"source-identity fixture; video processing is mocked")
         self.out_dir = self.root / "run"
         self.decision = "auto_pass"
+        self.clock_decision = "confirmed"
         self.failure_stage: str | None = None
         self.mutate_source_after_qc = False
         self.calls: list[list[str]] = []
@@ -125,6 +126,12 @@ class AutomaticResequenceRunTests(unittest.TestCase):
             self.write(output / "auto_qc.flagged_joins.csv", "join_index\n1\n")
             if self.mutate_source_after_qc:
                 self.video.write_bytes(b"changed source after scoring")
+        elif stage == "clock":
+            # The clock stage itself is tested on a made-up hive in test_tracking_clock.
+            self.assertEqual(self.argument(argv, "--tracks"), self.root / "tracks")
+            reasons = [] if self.clock_decision == "confirmed" else ["1 of 2 pieces do not match"]
+            report = {"decision": self.clock_decision, "reasons": reasons}
+            self.write(self.argument(argv, "--out-dir") / "clock.json", json.dumps(report))
         elif stage == "review":
             output = self.argument(argv, "--out")
             self.write(output, "flagged review video fixture")
@@ -163,6 +170,31 @@ class AutomaticResequenceRunTests(unittest.TestCase):
     def run_fixture(self) -> dict:
         return workflow.run_resequence(self.video, self.out_dir, profile="edmond-2019-v1")
 
+    def tracked_fixture(self) -> dict:
+        """The matrix profile with tracking. The mocked stages also write its order file."""
+        video = self.root / "start04__20190609_235950_side0_top.mp4"
+        self.video = self.video.rename(video) if self.video.exists() else video
+        for day in (4, 5):
+            self.write(self.root / f"tracks/beetrajectories_{day:03d}.hdf", "tracking fixture")
+        self.probe.return_value["nb_frames"] = "40"
+        stage = self.pipeline_stage
+
+        def matrix_stage(argv: list[str]) -> int:
+            outcome = stage(argv)
+            if argv[0] == "order":
+                order = self.argument(argv, "--out")
+                (order / "greedy_order.csv").rename(order / "global_order.csv")
+            elif argv[0] == "qc":
+                summary = json.loads(self.summary.read_text())
+                summary["settings"] = {"all_source_frames": True}
+                self.summary.write_text(json.dumps(summary))
+            return outcome
+
+        cli.main.side_effect = matrix_stage
+        return workflow.run_resequence(
+            self.video, self.out_dir, profile="edmond-2019-v2", tracks=self.root / "tracks"
+        )
+
     def manual_fixture(self) -> dict:
         self.decision = "manual_review_required"
         return self.run_fixture()
@@ -181,6 +213,47 @@ class AutomaticResequenceRunTests(unittest.TestCase):
         self.assertEqual(Path(result["video"]), self.argument(self.calls[-1], "--out"))
         self.assertEqual(self.calls[-1][self.calls[-1].index("--quality") + 1], "low")
         approve.assert_not_called()
+
+    def test_tracking_confirms_the_order_before_the_render_uses_its_clock(self) -> None:
+        result = self.tracked_fixture()
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([argv[0] for argv in self.calls[-4:]], ["qc", "clock", "render", "compress"])
+        clock = self.out_dir / "clock/clock.json"
+        self.assertEqual(self.argument(self.calls[-2], "--clock"), clock)
+        self.assertIn("clock/clock.json", result["artifacts"])
+        self.assertEqual(result["tracks"], str(self.root / "tracks"))
+        self.assertIn("h5py", result["software"]["packages"])
+
+    def test_order_that_tracking_contradicts_is_never_rendered(self) -> None:
+        self.clock_decision = "not_confirmed"
+        with self.assertRaisesRegex(ValueError, "1 of 2 pieces do not match.*pieces.csv"):
+            self.tracked_fixture()
+        self.assertEqual(self.calls[-1][0], "clock")
+        manifest = json.loads((self.out_dir / "run.json").read_text())
+        self.assertEqual(manifest["status"], "failed")
+
+    def test_tracked_run_with_a_flagged_join_still_needs_one_approval(self) -> None:
+        self.decision = "manual_review_required"
+        self.assertEqual(self.tracked_fixture()["status"], "manual_review_required")
+        self.calls.clear()
+        result = workflow.approve_resequence(
+            self.out_dir, reviewer="fixture reviewer", note="Inspected every flagged join."
+        )
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual([argv[0] for argv in self.calls], ["render", "compress"])
+        self.assertIn("--clock", self.calls[0])
+
+    def test_tracking_problems_stop_the_run_before_any_stage(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs profile edmond-2019-v2"):
+            workflow.run_resequence(
+                self.video, self.out_dir, profile="edmond-2019-v1", tracks=self.root
+            )
+        with self.assertRaisesRegex(ValueError, "top-camera"):
+            workflow.run_resequence(
+                self.video, self.out_dir, profile="edmond-2019-v2", tracks=self.root
+            )
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.out_dir.exists())
 
     def test_flagged_run_stops_with_review_video_and_never_approves(self) -> None:
         with mock.patch.object(approve_manual_join_qc, "create_approval") as approve:

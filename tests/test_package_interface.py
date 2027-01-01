@@ -140,6 +140,17 @@ class PackageInterfaceTests(unittest.TestCase):
         self.assertNotIn(".[resequence]", result.stderr)
         self.assertNotIn("/absolute/path/", result.stderr)
 
+    def test_missing_tracking_extra_is_named(self) -> None:
+        code = (
+            "import sys; sys.modules['h5py'] = None; "
+            "from hive_video.cli import main; "
+            "sys.exit(main(['resequence', 'clock', '--help']))"
+        )
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("requires h5py", result.stderr)
+        self.assertIn("uv tool install 'hive-video[tracking]'", result.stderr)
+
     def test_download_module_runs_outside_checkout(self) -> None:
         repository = Path(__file__).parents[1]
         result = subprocess.run(
@@ -163,6 +174,8 @@ class PackageInterfaceTests(unittest.TestCase):
             ("diagnostics.make_join_review_video", "review"),
             ("diagnostics.approve_manual_join_qc", "approve"),
             ("diagnostics.diagnose_segment_discontinuities", "diagnose"),
+            ("fetch_tracking", "fetch-tracking"),
+            ("tracking_clock", "clock"),
             ("reassemble_video_from_segments", "render"),
             ("compress_resequenced", "compress"),
         )

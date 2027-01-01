@@ -21,6 +21,11 @@ resequence = [
     "pillow>=12.2.0",
     "scipy>=1.13",
 ]
+tracking = [
+    "hive-video[resequence]",
+    "h5py>=3.11",
+    "matplotlib>=3.8",
+]
 
 [project.scripts]
 hive-video = "hive_video.cli:main"
@@ -37,6 +42,8 @@ only-include = ["pyproject.toml", "LICENSE", "docs/agent-generated/package-readm
 
 [dependency-groups]
 dev = [
+    "h5py>=3.11",
+    "matplotlib>=3.8",
     "ruff>=0.5",
 ]
 research = [

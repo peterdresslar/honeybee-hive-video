@@ -12,10 +12,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from hive_video._binaries import resolve_binary
 
+from .frame_clock import CLOCK_FIELDS, FRAME_CLOCK_FIELDS, read_frame_clock
+
 INCOMPLETE_EXIT_CODE = 75
+MAPPING_FIELDS = [
+    "output_frame_idx",
+    "output_time_s",
+    "output_time_mmss",
+    "segment_order",
+    "source_order",
+    "segment_id",
+    "source_frame_idx",
+    "source_time_s",
+    "source_time_mmss",
+]
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -46,6 +60,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Require a fresh output and a complete explicit order. Render and verify "
             "every source frame including the final one. No slicing, resume or overwrite."
+        ),
+    )
+    parser.add_argument(
+        "--clock",
+        type=Path,
+        default=None,
+        help=(
+            "clock.json from the clock stage. Puts the date, time and tracking frame in the "
+            "caption and the frame map, and adds a black frame for each image the camera "
+            "skipped. Requires --all-source-frames."
         ),
     )
     parser.add_argument(
@@ -133,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--all-source-frames cannot render a slice of the order")
         if args.overwrite:
             parser.error("--all-source-frames requires fresh output without --overwrite")
+    elif args.clock is not None:
+        parser.error("--clock requires --all-source-frames")
     return args
 
 
@@ -354,6 +380,50 @@ def segment_output_frame_count(segment: dict) -> int:
     )
 
 
+def group_clock_rows(
+    rows: list[dict[str, str]], segments: dict[int, dict], order: list[dict]
+) -> dict[int, list[dict[str, str]]]:
+    """Clock rows by source frame: the black frames just before an image, then the image itself.
+
+    Requires the clock to number exactly this order.
+    """
+    grouped, waiting = {}, []
+    for index, row in enumerate(rows):
+        if int(row["output_frame_idx"]) != index:
+            raise ValueError(f"Expected output frame {index} in the clock, got {row}")
+        waiting.append(row)
+        if row["blank"] == "0":
+            grouped[int(row["source_frame_idx"])] = waiting
+            waiting = []
+        elif row["blank"] != "1" or row["source_frame_idx"]:
+            raise ValueError(f"Expected a black frame without a source frame, got {row}")
+    expected = [
+        source_idx
+        for item in order
+        for source_idx in range(
+            segments[item["segment_id"]]["start_frame_idx"],
+            segments[item["segment_id"]]["end_frame_idx"] + 1,
+        )
+    ]
+    if waiting or list(grouped) != expected:
+        raise ValueError("The clock numbers a different order of frames than this render")
+    return grouped
+
+
+def clock_caption(row: dict[str, str], segment_id: int) -> str:
+    """Date and time to a tenth of a second, then the numbers that locate the frame.
+
+    Numbers have a fixed width, so that the text stays still from frame to frame.
+    """
+    moment = row["clock_time"].replace("T", " ")[:-2]
+    tracking, output = int(row["tracking_frame"]), int(row["output_frame_idx"])
+    numbers = f"tracking {tracking:06d}   frame {output:06d}"
+    if row["blank"] == "1":
+        return f"{moment}   {numbers}   image missing"
+    source = int(row["source_frame_idx"])
+    return f"{moment}   {numbers}   raw {source:06d}   segment {segment_id:03d}"
+
+
 def write_parts_manifest(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(f"{path.suffix}.partial")
@@ -412,22 +482,9 @@ def draw_caption(frame, caption: str, caption_height: int, font_scale: float, th
     return output
 
 
-def write_frame_mapping_header(path: Path):
+def write_frame_mapping_header(path: Path, fieldnames: list[str]):
     f = path.open("w", newline="")
-    writer = csv.DictWriter(
-        f,
-        fieldnames=[
-            "output_frame_idx",
-            "output_time_s",
-            "output_time_mmss",
-            "segment_order",
-            "source_order",
-            "segment_id",
-            "source_frame_idx",
-            "source_time_s",
-            "source_time_mmss",
-        ],
-    )
+    writer = csv.DictWriter(f, fieldnames=fieldnames)
     writer.writeheader()
     return f, writer
 
@@ -461,6 +518,15 @@ def artifacts_are_complete(video: Path, mapping: Path, expected_frames: int) -> 
     if mapping_frames != expected_frames:
         return False
     return video_frame_count(video) == expected_frames
+
+
+def verify_clock_mapping(path: Path, clock_rows: list[dict[str, str]]) -> None:
+    """Check that the final map repeats every row of the clock, black frames included."""
+    with path.open(newline="") as handle:
+        for expected, row in zip(clock_rows, csv.DictReader(handle), strict=True):
+            actual = {field: row[field] for field in FRAME_CLOCK_FIELDS}
+            if actual != expected:
+                raise ValueError(f"Invalid mapping in {path}: expected {expected}, got {actual}")
 
 
 def verify_complete_mapping(path: Path, segments: dict[int, dict], order: list[dict]) -> None:
@@ -519,21 +585,10 @@ def concat_part_videos(out: Path, part_rows: list[dict]) -> bool:
     return True
 
 
-def combine_mapping_csvs(path: Path, part_rows: list[dict]) -> bool:
+def combine_mapping_csvs(path: Path, part_rows: list[dict], fieldnames: list[str]) -> bool:
     done = [row for row in part_rows if row["status"] == "done"]
     if len(done) != len(part_rows):
         return False
-    fieldnames = [
-        "output_frame_idx",
-        "output_time_s",
-        "output_time_mmss",
-        "segment_order",
-        "source_order",
-        "segment_id",
-        "source_frame_idx",
-        "source_time_s",
-        "source_time_mmss",
-    ]
     partial = path.with_suffix(f"{path.suffix}.partial")
     partial.unlink(missing_ok=True)
     with partial.open("w", newline="") as out_f:
@@ -563,6 +618,7 @@ def write_metadata(
     final_video_written: bool,
     final_mapping_written: bool,
     started_at: float,
+    black_frame_count: int,
 ) -> None:
     elapsed_s = time.monotonic() - started_at
     completed_parts = [row for row in part_rows if row["status"] == "done"]
@@ -605,6 +661,9 @@ def write_metadata(
     }
     if args.all_source_frames:
         metadata["all_source_frames"] = True
+    if args.clock is not None:
+        metadata["clock"] = str(args.clock.expanduser().resolve())
+        metadata["black_frame_count"] = black_frame_count
     partial = path.with_suffix(f"{path.suffix}.partial")
     partial.write_text(json.dumps(metadata, indent=2) + "\n")
     partial.replace(path)
@@ -662,6 +721,12 @@ def main(argv: list[str] | None = None) -> int:
         ):
             if artifact.exists() or artifact.is_symlink():
                 raise FileExistsError(f"Choose a fresh render output, found {artifact}")
+    clock_rows = clock = None
+    mapping_fields = MAPPING_FIELDS
+    if args.clock is not None:
+        clock_rows = read_frame_clock(args.clock.expanduser().resolve(), source_video)
+        clock = group_clock_rows(clock_rows, segments, order)
+        mapping_fields = [*MAPPING_FIELDS, *CLOCK_FIELDS]
     parts_dir.mkdir(parents=True, exist_ok=not args.all_source_frames)
     write_order(order_path, order)
     safeword_file = args.safeword_file.expanduser()
@@ -703,10 +768,14 @@ def main(argv: list[str] | None = None) -> int:
                 stopped_by_safeword = True
                 break
 
-            part_frame_count = sum(
-                segment_output_frame_count(segments[int(order_row["segment_id"])])
-                for order_row in part_order
-            )
+            part_segments = [segments[int(order_row["segment_id"])] for order_row in part_order]
+            part_frame_count = sum(map(segment_output_frame_count, part_segments))
+            if clock is not None:
+                part_frame_count = sum(
+                    len(clock[source_idx])
+                    for segment in part_segments
+                    for source_idx in range(segment["start_frame_idx"], segment["end_frame_idx"] + 1)
+                )
             part_video = parts_dir / f"part_{part_index:04d}.mp4"
             part_mapping = parts_dir / f"part_{part_index:04d}.frame_mapping.csv"
             order_start = part_order[0]["order"]
@@ -751,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
                         f"Could not open output video writer: {partial_video}"
                     )
                 mapping_file, mapping_writer = write_frame_mapping_header(
-                    partial_mapping
+                    partial_mapping, mapping_fields
                 )
                 local_output_frame_idx = output_frame_idx
                 try:
@@ -801,16 +870,41 @@ def main(argv: list[str] | None = None) -> int:
                                 (out_width, out_height),
                                 interpolation=cv2.INTER_AREA,
                             )
+                            clock_row = {}
+                            if clock is not None:
+                                *black_rows, clock_row = clock[source_frame_idx]
+                                for black_row in black_rows:
+                                    writer.write(
+                                        draw_caption(
+                                            np.zeros_like(frame),
+                                            clock_caption(black_row, segment_id),
+                                            args.caption_height,
+                                            args.caption_font_scale,
+                                            args.caption_thickness,
+                                        )
+                                    )
+                                    black_time_s = local_output_frame_idx / args.fps
+                                    mapping_writer.writerow(
+                                        {
+                                            "output_frame_idx": local_output_frame_idx,
+                                            "output_time_s": f"{black_time_s:.6f}",
+                                            "output_time_mmss": seconds_to_mmss(black_time_s),
+                                            **{field: black_row[field] for field in CLOCK_FIELDS},
+                                        }
+                                    )
+                                    local_output_frame_idx += 1
                             output_time_s = local_output_frame_idx / args.fps
                             source_time_s = source_frame_idx / args.fps
                             caption = (
-                                f"current_frame={local_output_frame_idx} "
-                                f"current={seconds_to_mmss(output_time_s)} "
-                                f"source_frame={source_frame_idx} "
-                                f"source={seconds_to_mmss(source_time_s)} "
-                                f"segment={segment_id} order={segment_order} "
-                                f"source_order={source_order}"
+                                f"current_frame={local_output_frame_idx:06d} "
+                                f"current={seconds_to_mmss(output_time_s):0>10} "
+                                f"source_frame={source_frame_idx:06d} "
+                                f"source={seconds_to_mmss(source_time_s):0>10} "
+                                f"segment={segment_id:03d} order={segment_order:03d} "
+                                f"source_order={source_order:03d}"
                             )
+                            if clock is not None:
+                                caption = clock_caption(clock_row, segment_id)
                             writer.write(
                                 draw_caption(
                                     frame,
@@ -831,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "source_frame_idx": source_frame_idx,
                                     "source_time_s": f"{source_time_s:.6f}",
                                     "source_time_mmss": seconds_to_mmss(source_time_s),
+                                    **{field: clock_row[field] for field in CLOCK_FIELDS if clock},
                                 }
                             )
                             local_output_frame_idx += 1
@@ -898,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("existing final artifacts are incomplete or unverified; rebuilding")
             print(f"concatenating final video: {out}", flush=True)
             final_video_written = concat_part_videos(out, part_rows)
-            final_mapping_written = combine_mapping_csvs(mapping_path, part_rows)
+            final_mapping_written = combine_mapping_csvs(mapping_path, part_rows, mapping_fields)
             if not artifacts_are_complete(
                 out, mapping_path, expected_output_frames
             ):
@@ -910,7 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("not all parts are complete; final concat deferred until restart", flush=True)
 
-    if all_parts_done and args.all_source_frames:
+    if all_parts_done and clock_rows is not None:
+        verify_clock_mapping(mapping_path, clock_rows)
+    elif all_parts_done and args.all_source_frames:
         verify_complete_mapping(mapping_path, segments, order)
 
     write_metadata(
@@ -928,6 +1025,7 @@ def main(argv: list[str] | None = None) -> int:
         final_video_written,
         final_mapping_written,
         started_at,
+        sum(row["blank"] == "1" for row in clock_rows or []),
     )
     if final_video_written:
         print(f"wrote video: {out}")

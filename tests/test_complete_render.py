@@ -12,7 +12,12 @@ from unittest import mock
 import cv2
 import numpy as np
 
+from hive_video.resequence import frame_clock
 from hive_video.resequence import reassemble_video_from_segments as renderer
+from hive_video.resequence.diagnostics.auto_qc_segment_joins import (
+    input_fingerprint,
+    sha256_file,
+)
 
 
 class CompleteRenderTests(unittest.TestCase):
@@ -79,6 +84,91 @@ class CompleteRenderTests(unittest.TestCase):
             self.assertFalse(cap.read()[0])
         finally:
             cap.release()
+
+    def test_plain_captions_pad_every_number(self):
+        with mock.patch.object(renderer, "draw_caption", wraps=renderer.draw_caption) as draw:
+            self.assertEqual(renderer.main(self.argv), 0)
+        captions = [call.args[1] for call in draw.call_args_list]
+        self.assertEqual(
+            captions[2],
+            "current_frame=000002 current=000:00.080 source_frame=000004 source=000:00.160 "
+            "segment=002 order=001 source_order=001",
+        )
+        self.assertEqual({len(caption) for caption in captions}, {len(captions[2])})
+
+    def write_clock(self, source=(0, 1, 4, 5, 2, 3), decision="confirmed") -> Path:
+        """A clock with two images lost before raw frame 5, which plays fourth."""
+        fit = {"rate": 0.999, "stretches": [{"first": 0, "c": 242_990.2}, {"first": 3, "c": 0}]}
+        fit["stretches"][1]["c"] = fit["stretches"][0]["c"] + 2 * fit["rate"]
+        table = self.root / "frame_clock.csv"
+        numbered = frame_clock.number_frames(np.array(source), fit)
+        frame_clock.write_frame_clock(table, *numbered, first_day=4)
+        report = {
+            "decision": decision,
+            "reasons": [] if decision == "confirmed" else ["1 of 3 pieces do not match"],
+            "inputs": {"video": input_fingerprint(self.video, hash_contents=False)},
+            "frame_clock": {"file": table.name, "sha256": sha256_file(table)},
+        }
+        path = self.root / "clock.json"
+        path.write_text(json.dumps(report))
+        return path
+
+    def test_clock_adds_black_frames_times_and_map_columns(self):
+        clock = str(self.write_clock())
+        captions = []
+        draw = renderer.draw_caption
+
+        def record(frame, caption, *style):
+            captions.append(caption)
+            return draw(frame, caption, *style)
+
+        with mock.patch.object(renderer, "draw_caption", side_effect=record):
+            self.assertEqual(renderer.main([*self.argv, "--clock", clock]), 0)
+        with self.out.with_suffix(".frame_mapping.csv").open(newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(
+            list(rows[0]), [*renderer.MAPPING_FIELDS, *frame_clock.CLOCK_FIELDS]
+        )
+        self.assertEqual([row["source_frame_idx"] for row in rows], ["0", "1", "4", "", "", *"523"])
+        self.assertEqual([row["segment_id"] for row in rows], ["0", "0", "2", "", "", "2", "1", "1"])
+        self.assertEqual([row["output_frame_idx"] for row in rows], [str(i) for i in range(8)])
+        self.assertEqual(
+            [int(row["tracking_frame"]) for row in rows], [242_990 + i for i in range(8)]
+        )
+        metadata = json.loads(self.out.with_suffix(".metadata.json").read_text())
+        self.assertEqual((metadata["output_frame_count"], metadata["black_frame_count"]), (8, 2))
+        self.assertEqual(
+            captions[2:5],
+            [
+                "2019-06-09 22:29:57.3   tracking 242992   frame 000002   raw 000004   segment 002",
+                "2019-06-09 22:29:57.7   tracking 242993   frame 000003   image missing",
+                "2019-06-09 22:29:58.0   tracking 242994   frame 000004   image missing",
+            ],
+        )
+        cap = cv2.VideoCapture(str(self.out))
+        try:
+            brightness = []
+            while (item := cap.read())[0]:
+                brightness.append(float(item[1][-32:].mean()))
+        finally:
+            cap.release()
+        self.assertEqual(len(brightness), 8)
+        for value, raw in zip(brightness, [0, 1, 4, None, None, 5, 2, 3], strict=True):
+            self.assertAlmostEqual(value, 0 if raw is None else 30 + 40 * raw, delta=15)
+
+    def test_a_clock_must_confirm_exactly_this_render(self):
+        for clock, message in (
+            (lambda: self.write_clock(decision="not_confirmed"), "1 of 3 pieces do not match"),
+            (lambda: self.write_clock(source=(0, 1, 2, 3, 4, 5)), "different order of frames"),
+            (lambda: self.write_clock(source=(0, 1, 4, 5, 2)), "different order of frames"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                renderer.main([*self.argv, "--clock", str(clock())])
+            self.assertFalse(self.out.exists())
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit):
+                renderer.parse_args([*self.argv[:-1], "--clock", "clock.json"])
+        self.assertIn("--clock requires --all-source-frames", stderr.getvalue())
 
     def test_partition_must_cover_exactly_the_reported_frames(self):
         original = self.segments.read_text()

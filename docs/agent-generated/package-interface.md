@@ -25,7 +25,7 @@ uv tool install 'hive-video[resequence]'
 uv add 'hive-video[resequence]'
 ```
 
-In an already activated virtual environment, use `uv pip install 'hive-video[resequence]'`. Omit `[resequence]` for the base package.
+In an already activated virtual environment, use `uv pip install 'hive-video[resequence]'`. Omit `[resequence]` for the base package. The `tracking` extra includes `resequence` and adds h5py and Matplotlib for the [clock from the bee tracking](resequencing.md#clock-time-from-the-bee-tracking).
 
 For development or testing a source revision, run `uv tool install .` or `uv tool install '.[resequence]'` from the checkout root. A consuming Python project can use `uv add '/absolute/path/to/honeybee-hive-video[resequence]'` to install that checkout.
 
@@ -89,6 +89,8 @@ The command detects cuts, orders segments, and checks joins. An automatic pass w
 hive-video resequence finish --out-dir work/example_01 --reviewer "Your name" --note "What you checked"
 ```
 
+With `--profile edmond-2019-v2`, add `--tracks` and a folder of published bee tracking to check the order against the tracked bees before rendering. The captions and frame map then carry the date, time and tracking frame, and a black frame stands for each image the camera skipped. An order that the tracking does not confirm is not rendered. See [clock time from the bee tracking](resequencing.md#clock-time-from-the-bee-tracking). In Python, pass `tracks=` to `run_resequence`, and call it under `if __name__ == "__main__":` in a script, because this stage starts worker processes.
+
 Python calls use the same path:
 
 ```python
@@ -120,7 +122,9 @@ Each stage accepts the arguments of its existing tool; use its `--help` to inspe
 | `review` | Render a join review video | `diagnostics.make_join_review_video` |
 | `approve` | Record or check a human review decision | `diagnostics.approve_manual_join_qc` |
 | `diagnose` | Inspect discontinuities within segments | `diagnostics.diagnose_segment_discontinuities` |
-| `render` | Validate join QC and render from the validated order | `cli` gate, then `reassemble_video_from_segments` |
+| `fetch-tracking` | Download days of the published 2019 bee tracking | `fetch_tracking` |
+| `clock` | Check the order against the tracking and number every frame | `tracking_clock` |
+| `render` | Validate join QC and render from the validated order. `--clock` adds the clock and black frames | `cli` gate, then `reassemble_video_from_segments` |
 | `compress` | Create a smaller sharing derivative | `compress_resequenced` |
 
 In the staged workflow, source-cut inspection is a human step between `prepare-cuts` and `build-segments`. The `render` command requires the QC report, exact source, detector metadata, segment table, and complete order:

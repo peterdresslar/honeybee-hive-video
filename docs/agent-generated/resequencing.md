@@ -20,11 +20,45 @@ For the Python API, use `run_resequence(video, out_dir, profile="edmond-2019-v2"
 | `order/ranked_edges.csv` | All candidate means across 100 frame pairs per directed edge, at width 96. |
 | `review/auto_qc.join_scores.csv` | The width-128 direct score, successor and predecessor alternatives, lag-ten score, matrix mean, rise and advisory gap. Blank gap means unknown. |
 | `review/auto_qc.summary.json` | Each `adjacency` entry contains the full 10 × 10 matrix. Cell [0][0] compares the last frame with the first. Rows go backward in the outgoing piece and columns forward in the incoming piece. |
-| `output/resequenced.archival.frame_mapping.csv` | Every raw frame is mapped once, including the last source ordinal. Estimated gaps never insert frames or correct the clock. |
+| `output/resequenced.archival.frame_mapping.csv` | Every raw frame is mapped once, including the last source ordinal. Estimated gaps never insert frames or correct the clock. A render with tracking adds the clock columns below. |
 
 V2 examines exact multiples of 1,800 frames from the start of each detected segment. A new boundary lets the optimizer separate shuffled pieces or place continuous ones back together. An explicit `keep=0` veto is preserved. Nonmultiples can still hide missed cuts. A segment under ten frames, undecodable video, invalid calibration or incorrect coverage stops processing. The profile uses a fresh output and cannot resume old parts.
 
 For explicit stages, use the exact argument lists recorded under `commands` in `run.json`. V2 adds `--source-ordinals` for detection, `--allow-empty` for cut preparation, `--piece-frames 1800` for building segments, and `--signature cross --window-frames 10 --top-k 0 --solver-time-limit-s 120` for ordering. Pass `order/global_order.csv` to QC, review and rendering. Both QC and rendering require `--all-source-frames`. See [HV-R005](METHODS.md#hv-r005--recover-missed-cuts-and-test-one-complete-path) for calibration limits. The older scheduled launchers below retain their original settings.
+
+## Clock time from the bee tracking
+
+Many bees in the 2019 recordings carry a numbered tag, and the published tracking says where each tag was three times per second. The clock stage compares that with the tags it finds in the video. It confirms or refuses the order without looking at the joins, and it gives every frame its time. [HV-R006](METHODS.md#hv-r006--check-the-order-against-the-bee-tracking-and-number-frames-with-its-clock) has the rule, the evidence and the limits.
+
+Fetch the tracking for the days of the recording. Day 0 is 5 June 2019, and a recording that starts in the evening of day N needs days N and N + 1. Each day is over 1 GB. The 2018 tracking uses the same file names, so keep the two apart. Then pass the folder to a run.
+
+```bash
+uv sync --locked --extra tracking
+uv run --no-sync hive-video resequence fetch-tracking 4 5 --out-dir work/tracking-2019
+uv run --no-sync hive-video resequence run --profile edmond-2019-v2 \
+  --video start04__20190609_175013_side0_top.mp4 \
+  --tracks work/tracking-2019 --out-dir work/start04-side0
+```
+
+The video must be a top-camera original with its archive name, because the name gives the start time and the side. The stage takes about two minutes on a laptop with 18 cores. To check an existing order without rendering, use `hive-video resequence clock` with either `--segments` and `--order-csv` or the `--frame-map` of an older render.
+
+| File | What to check |
+| --- | --- |
+| `clock/clock.json` | `decision` is `confirmed` or `not_confirmed` with `reasons`. `formula` turns an image number into a clock time, `gaps` lists each pause, and `tracking_to_video_pixels` places tracked bees on the original image. |
+| `clock/pieces.csv` | One row per piece: whether it is confirmed, and `clock_difference`, how far the tracking alone would move it, in thirds of a second. |
+| `clock/offset.png` | In the lower panel the windows form one flat band that steps up at each pause. Red crosses are windows that do not fit. |
+| `clock/overlay.png` | Circles from the tracking on one image. They should sit on the tags. |
+| `clock/frame_clock.csv` | The number and time of every frame. Only a confirmed order has one. |
+
+Caption numbers are padded with zeros to a fixed width, with or without a clock, so the text stays still. The frame map keeps plain numbers. The caption of a render with a clock reads `2019-06-09 22:29:57.2   tracking 242991   frame 050401   raw 115875   segment 065`. Its frame map has four more columns.
+
+| Column | Meaning |
+| --- | --- |
+| `tracking_day`, `tracking_frame` | The tracking file and its `framenum`. The frame number starts again at 0 every midnight. |
+| `clock_time` | Local date and time, cut to milliseconds. |
+| `blank` | 1 for a black frame that stands for an image the camera skipped. It has no source frame or segment. Leave these out of training clips and motion measurements. |
+
+Read times from the map. Do not divide a frame number by three, which runs 88 s fast by the end of Start 04.
 
 ## Quickstart
 
@@ -117,7 +151,9 @@ The modules below live under `hive_video.resequence`; invoke a module with, for 
 
 5. `reassemble_video_from_segments.py` Render the ordered segments into a captioned MP4. This step is restartable: it writes part videos, skips completed parts, and checks `.safeword` between parts.
 
-6. `compress_resequenced.py` Make a separately named H.264 sharing copy at one of three recorded CRF profiles. It validates resolution, frame rate, duration, and codec before atomically publishing the local derivative.
+6. `fetch_tracking.py` and `tracking_clock.py` Download days of the published bee tracking, then check the order against it and number every frame with its clock. `frame_clock.py` holds the arithmetic. Optional, before rendering.
+
+7. `compress_resequenced.py` Make a separately named H.264 sharing copy at one of three recorded CRF profiles. It validates resolution, frame rate, duration, and codec before atomically publishing the local derivative.
 
 ## Diagnostics
 

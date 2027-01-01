@@ -70,12 +70,15 @@ def _stage(command: list[str], log_path: Path) -> None:
         raise RuntimeError(f"Resequencing {command[0]} returned {outcome}; see {log_path}")
 
 
-def _commands(video: Path, root: Path, profile: str) -> dict[str, list[str]]:
+def _commands(
+    video: Path, root: Path, profile: str, tracks: Path | None = None
+) -> dict[str, list[str]]:
     """Pin the stage settings, including the source-ordinal policy, in the run manifest."""
     matrix = profile == MATRIX_PROFILE
     qc, order, review = root / "qc", root / "order", root / "review"
     segments = str(root / "segments/segments.csv")
     order_csv, edges = str(order / order_filename(profile)), str(order / "ranked_edges.csv")
+    clock = root / "clock"
     return {
         "detect": [
             "detect",
@@ -158,6 +161,25 @@ def _commands(video: Path, root: Path, profile: str) -> dict[str, list[str]]:
             "--min-margin-ratio",
             "2",
         ],
+        **(
+            {
+                "clock": [
+                    "clock",
+                    "--video",
+                    str(video),
+                    "--segments",
+                    segments,
+                    "--order-csv",
+                    order_csv,
+                    "--tracks",
+                    str(tracks),
+                    "--out-dir",
+                    str(clock),
+                ]
+            }
+            if tracks
+            else {}
+        ),
         "review": [
             "review",
             str(video),
@@ -195,6 +217,7 @@ def _commands(video: Path, root: Path, profile: str) -> dict[str, list[str]]:
             "--order-csv",
             order_csv,
             *(["--all-source-frames"] if matrix else []),
+            *(["--clock", str(clock / "clock.json")] if tracks else []),
             "--require-complete-order",
             "--out",
             str(root / "output/resequenced.archival.mp4"),
@@ -244,10 +267,19 @@ def _validate_qc(root: Path, video: Path, profile: str) -> str:
     return decision
 
 
+def _check_clock(root: Path) -> None:
+    report = json.loads((root / "clock/clock.json").read_text())
+    if report["decision"] != "confirmed":
+        raise ValueError(
+            f"Tracking did not confirm the order: {'; '.join(report['reasons'])}. "
+            f"See {root / 'clock/pieces.csv'}. A new run without tracks renders without the clock"
+        )
+
+
 def _artifacts(root: Path) -> dict[str, str]:
     return {
         str(path.relative_to(root)): file_sha256(path)
-        for folder in ("qc", "segments", "order", "review", "output")
+        for folder in ("qc", "segments", "order", "review", "clock", "output")
         for path in sorted((root / folder).rglob("*"))
         if path.is_file()
     }
@@ -286,10 +318,15 @@ def _record_failure(root: Path, manifest: dict, error: BaseException) -> None:
     error.add_note(f"Resequencing artifacts and stage log: {root}")
 
 
-def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
+def run_resequence(
+    video: Path, out_dir: Path, *, profile: str, tracks: Path | None = None
+) -> dict:
     """Run to a validated render or a manual-review stop, in a new directory.
 
     Select ``edmond-2019-v2`` for matrix scoring or ``edmond-2019-v1`` for the original pilot.
+    ``tracks`` is a folder with the published bee tracking. With it, the order must also match the
+    tracked bees, and the render gets clock times and a black frame for each image the camera
+    skipped (HV-R006). It needs ``edmond-2019-v2``.
     Returns a run manifest with ``status``, ``video`` and ``review_video`` paths.
     A manual-review stop is a normal return; computation failures raise.
     Source cuts remain unreviewed, even if joins pass or are manually approved.
@@ -301,6 +338,8 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
 
     if profile not in PROFILES:
         raise ValueError(f"Expected profile in {PROFILES}, got {profile!r}")
+    if tracks is not None and profile != MATRIX_PROFILE:
+        raise ValueError(f"Tracking needs profile {MATRIX_PROFILE}, got {profile}")
     video, root = Path(video).expanduser().resolve(), Path(out_dir).expanduser().resolve()
     if not video.is_file():
         raise FileNotFoundError(f"Source video does not exist: {video}")
@@ -310,10 +349,17 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
     probe = _probe(video, binaries["ffprobe"]["path"])
     if _frame_rate(probe, video) != 25:
         raise ValueError(f"Profile {profile} requires 25 fps input: {video}")
-    commands = _commands(video, root, profile)
     packages = ["hive-video", "numpy", "opencv-python", "pillow"]
     if profile == MATRIX_PROFILE:
         packages.append("scipy")
+    if tracks is not None:
+        from .tracking_clock import recording_of, tracking_files
+
+        # Hours of detection come first, so look for the tracking files now.
+        tracks = Path(tracks).expanduser().resolve()
+        tracking_files(tracks, recording_of(video)[0], int(probe["nb_frames"]))
+        packages += ["h5py", "matplotlib"]
+    commands = _commands(video, root, profile, tracks)
     package_dir = Path(__file__).resolve().parents[1]
     manifest = {
         "schema_version": 1,
@@ -324,6 +370,7 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
         "run_dir": str(root),
         "source": input_fingerprint(video, hash_contents=False),
         "source_probe": probe,
+        "tracks": None if tracks is None else str(tracks),
         "commands": commands,
         "video": None,
         "review_video": None,
@@ -359,6 +406,10 @@ def run_resequence(video: Path, out_dir: Path, *, profile: str) -> dict:
         _check_source(manifest)
         decision = _validate_qc(root, video, profile)
         manifest["join_qc_decision"] = decision
+        if tracks is not None:
+            _stage(commands["clock"], root / "stages.log")
+            _check_source(manifest)
+            _check_clock(root)
         if decision == "auto_pass":
             return _render(root, manifest)
         _stage(commands["review"], root / "stages.log")
@@ -394,7 +445,8 @@ def approve_resequence(out_dir: Path, *, reviewer: str, note: str) -> dict:
         raise ValueError(f"Expected manual_review_required; got {manifest['status']!r}")
     video = Path(manifest["source"]["path"])
     _check_source(manifest)
-    if manifest["commands"] != _commands(video, root, manifest["profile"]):
+    tracks = Path(manifest["tracks"]) if manifest.get("tracks") else None
+    if manifest["commands"] != _commands(video, root, manifest["profile"], tracks):
         raise ValueError(f"Run settings or location changed: {root}")
     if manifest["artifacts"] != _artifacts(root):
         raise ValueError(f"Run artifacts changed; the saved review is stale: {root}")
@@ -420,6 +472,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--video", type=Path, required=True)
     run.add_argument("--out-dir", type=Path, required=True)
     run.add_argument("--profile", choices=PROFILES, required=True)
+    run.add_argument(
+        "--tracks",
+        type=Path,
+        help="Folder with the bee tracking, to check the order and add clock times.",
+    )
     finish = subparsers.add_parser(
         "finish", help="Approve the reviewed joins and finish rendering."
     )
@@ -428,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     finish.add_argument("--note", required=True)
     args = parser.parse_args(argv)
     if args.command == "run":
-        run_resequence(args.video, args.out_dir, profile=args.profile)
+        run_resequence(args.video, args.out_dir, profile=args.profile, tracks=args.tracks)
     else:
         approve_resequence(args.out_dir, reviewer=args.reviewer, note=args.note)
     return 0

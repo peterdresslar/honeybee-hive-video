@@ -79,7 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Run the automatic workflow or one explicit resequencing stage. Render requires an input-bound QC decision "
             "and, when flagged, a current manual approval. Stage parameters and diagnostic "
             "helper functions preserve the established method. Heavy stages require "
-            "the hive-video[resequence] extra."
+            "the hive-video[resequence] extra, and the clock stage hive-video[tracking]."
         ),
     )
     parser.add_argument(
@@ -96,6 +96,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "review",
             "approve",
             "diagnose",
+            "fetch-tracking",
+            "clock",
             "render",
             "compress",
         ),
@@ -124,18 +126,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .diagnostics.approve_manual_join_qc import main as run
         elif args.stage == "diagnose":
             from .diagnostics.diagnose_segment_discontinuities import main as run
+        elif args.stage == "fetch-tracking":
+            from .fetch_tracking import main as run
+        elif args.stage == "clock":
+            from .tracking_clock import main as run
         elif args.stage == "render":
             return _render(args.stage_args)
         else:
             from .compress_resequenced import main as run
         result = run(args.stage_args)
     except ModuleNotFoundError as error:
-        if error.name in {"numpy", "cv2", "PIL", "scipy"}:
+        if error.name in {"numpy", "cv2", "PIL", "scipy", "h5py", "matplotlib"}:
+            tracked = args.stage == "clock" or error.name in {"h5py", "matplotlib"}
+            extra = "hive-video[tracking]" if tracked else "hive-video[resequence]"
             raise RuntimeError(
                 f"Resequencing stage {args.stage!r} requires {error.name}; "
                 "install the optional dependencies with: "
-                "uv tool install 'hive-video[resequence]'. For APIs in another project, use: "
-                "uv add 'hive-video[resequence]'"
+                f"uv tool install '{extra}'. For APIs in another project, use: "
+                f"uv add '{extra}'"
             ) from error
         raise
     return 0 if result is None else result
